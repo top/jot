@@ -75,9 +75,33 @@ public actor OpenAIClient {
     }
 
     public func cleanup(prompt: String, config: OpenAIConfig, deadline: TimeInterval) async throws -> String {
+        try await chat(content: prompt, config: config, deadline: deadline)
+    }
+
+    /// One-step mode: the audio rides inside a chat/completions request as an
+    /// `input_audio` part, so one audio-capable chat model transcribes AND cleans.
+    public func transcribeAndClean(wavData: Data, prompt: String, config: OpenAIConfig, deadline: TimeInterval) async throws -> String {
+        try await chat(content: Self.audioContent(wavData: wavData, prompt: prompt), config: config, deadline: deadline)
+    }
+
+    static func audioContent(wavData: Data, prompt: String) -> [[String: Any]] {
+        [
+            ["type": "text", "text": prompt],
+            ["type": "input_audio", "input_audio": ["data": wavData.base64EncodedString(), "format": "wav"]],
+        ]
+    }
+
+    private func chat(content: Any, config: OpenAIConfig, deadline: TimeInterval) async throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: Self.chatPayload(content: content, config: config))
+        let data = try await post(path: "chat/completions", body: body, contentType: "application/json",
+                                  config: config, model: config.llmModel, deadline: deadline)
+        return try Self.extractCompletion(from: data)
+    }
+
+    static func chatPayload(content: Any, config: OpenAIConfig) -> [String: Any] {
         var payload: [String: Any] = [
             "model": config.llmModel,
-            "messages": [["role": "user", "content": prompt]],
+            "messages": [["role": "user", "content": content]],
             "stream": false,
         ]
         switch config.llmThinkingControl {
@@ -90,10 +114,7 @@ public actor OpenAIClient {
         case .reasoningEffort:
             payload["reasoning_effort"] = config.llmThinkingEnabled ? "medium" : "none"
         }
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        let data = try await post(path: "chat/completions", body: body, contentType: "application/json",
-                                  config: config, model: config.llmModel, deadline: deadline)
-        return try Self.extractCompletion(from: data)
+        return payload
     }
 
     public enum ConnectionCheck: Equatable, Sendable {

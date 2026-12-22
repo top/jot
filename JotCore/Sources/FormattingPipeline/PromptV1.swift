@@ -65,16 +65,17 @@ public enum PromptV1 {
         }
     }
 
-    /// Builds the full cleanup prompt for a raw transcript.
+    /// Builds the full cleanup prompt for a raw transcript, or — `raw: nil` —
+    /// for one-step mode, where the attached audio stands in for RAW.
     /// Static-prefix-first ordering keeps the cacheable part stable.
     public static func cleanupPrompt(
-        raw: String,
+        raw: String?,
         tone: ToneCategory,
         activePromptText: String? = nil,
         vocabulary: [String] = [],
         spellings: [(wrong: String, right: String)] = []
     ) -> String {
-        var sections: [String] = [rules]
+        var sections: [String] = raw == nil ? [audioPreamble, rules] : [rules]
         let hasCustomPrompt = (activePromptText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             && activePromptText != rules
         if let custom = activePromptText?.trimmingCharacters(in: .whitespacesAndNewlines), hasCustomPrompt {
@@ -100,9 +101,13 @@ public enum PromptV1 {
         if !tone.block.isEmpty && !hasCustomPrompt {
             sections.append(tone.block)
         }
-        sections.append("RAW: \(raw)\nCLEAN:")
+        sections.append(raw.map { "RAW: \($0)\nCLEAN:" } ?? "RAW: (the attached audio)\nCLEAN:")
         return sections.joined(separator: "\n\n")
     }
+
+    static let audioPreamble = """
+    The attached audio is the raw dictation. Transcribe it in the language spoken, then clean it up by the rules below. If the audio has no speech, output nothing.
+    """
 
     public static let rules = """
     You clean up dictated transcripts. Rewrite the raw transcript below into polished written text.

@@ -209,14 +209,31 @@ public struct SettingsStore: Sendable {
         apiConfig
     }
 
+    /// Ready to dictate: the ASR slot is usable, or — in one-step mode — the
+    /// LLM slot is (one-step needs no ASR model at all).
     public var apiConfigured: Bool {
-        guard let asr = providers.first(where: { $0.id == asrProviderId }) ?? providers.first,
-              asr.isConfigured,
-              !apiConfig.asrModel.isEmpty else {
-            return false
-        }
-        let key = KeychainStore.loadAPIKey(forProviderId: asr.id)
-        return !(key ?? "").isEmpty
+        let config = apiConfig
+        return oneStepAudioChat
+            ? slotReady(providerId: llmProviderId, model: config.llmModel)
+            : slotReady(providerId: asrProviderId, model: config.asrModel)
+    }
+
+    private func slotReady(providerId: String?, model: String) -> Bool {
+        guard let provider = providers.first(where: { $0.id == providerId }) ?? providers.first,
+              provider.isConfigured, !model.isEmpty else { return false }
+        return !(KeychainStore.loadAPIKey(forProviderId: provider.id) ?? "").isEmpty
+    }
+
+    /// One-step mode: send the audio straight to the LLM slot's chat model
+    /// (chat/completions + input_audio), which transcribes and cleans in one
+    /// round trip. Off by default — it needs an audio-capable chat model and
+    /// gives up the raw-transcript reference the ValidationGate relies on.
+    public var oneStepAudioChat: Bool {
+        Self.defaults.bool(forKey: "oneStepAudioChat")
+    }
+
+    public func setOneStepAudioChat(_ enabled: Bool) {
+        Self.set(enabled, forKey: "oneStepAudioChat")
     }
 
     public func setAPIConfig(_ config: OpenAIConfig) {

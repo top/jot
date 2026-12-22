@@ -422,6 +422,7 @@ struct ModelsPane: View {
     @State private var thinkingEnabled: Bool = false
     @State private var thinkingControl: LLMThinkingControl = .none
     @State private var cleanupPass: Bool = false
+    @State private var oneStep: Bool = false
     @State private var promptPresets: [PromptPreset] = []
     @State private var selectedPromptId: String = "general"
 
@@ -440,6 +441,7 @@ struct ModelsPane: View {
     var body: some View {
         Form {
             providersSection
+            pipelineSection
             asrSection
             llmSection
         }
@@ -520,6 +522,27 @@ struct ModelsPane: View {
         }
     }
 
+    // MARK: - Pipeline mode
+
+    private var pipelineSection: some View {
+        Section {
+            Picker("Mode", selection: $oneStep) {
+                Text("Two-step (ASR → LLM)").tag(false)
+                Text("One-step (audio chat model)").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: oneStep) { _, enabled in
+                settings.setOneStepAudioChat(enabled)
+            }
+        } header: {
+            Text("Pipeline")
+        } footer: {
+            Text(oneStep
+                ? "The LLM model below receives the audio directly (chat/completions + input_audio) and returns polished text in one request. It must accept audio input (e.g. gpt-audio, Gemini, Qwen-Omni, Voxtral on llama.cpp). If an ASR model is also set, it is used as a fallback on network errors."
+                : "A speech model transcribes, then an optional LLM pass polishes. Works with any OpenAI-compatible provider.")
+        }
+    }
+
     // MARK: - Section 2: Speech Recognition (ASR)
 
     private var asrSection: some View {
@@ -557,7 +580,9 @@ struct ModelsPane: View {
         } header: {
             Text("Speech Recognition (ASR)")
         } footer: {
-            Text("Audio transcription model. You can type manually or pick from fetched models.")
+            Text(oneStep
+                ? "Optional in one-step mode: used only as a fallback."
+                : "Audio transcription model. You can type manually or pick from fetched models.")
         }
     }
 
@@ -565,12 +590,14 @@ struct ModelsPane: View {
 
     private var llmSection: some View {
         Section {
-            Toggle("Enable Text Polish & Tone", isOn: $cleanupPass)
-                .onChange(of: cleanupPass) { _, enabled in
-                    settings.setSmartCleanupPass(enabled)
-                }
+            if !oneStep {
+                Toggle("Enable Text Polish & Tone", isOn: $cleanupPass)
+                    .onChange(of: cleanupPass) { _, enabled in
+                        settings.setSmartCleanupPass(enabled)
+                    }
+            }
 
-            if cleanupPass {
+            if cleanupPass || oneStep {
                 if providers.isEmpty {
                     Text("Add an API provider above to configure text polish.")
                         .font(JotUI.TypeScale.labelSmall())
@@ -682,6 +709,7 @@ struct ModelsPane: View {
         thinkingEnabled = config.llmThinkingEnabled
         thinkingControl = config.llmThinkingControl
         cleanupPass = settings.smartCleanupPassEnabled
+        oneStep = settings.oneStepAudioChat
         promptPresets = settings.promptPresets
         selectedPromptId = settings.selectedPromptId
     }

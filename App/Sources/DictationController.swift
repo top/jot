@@ -292,7 +292,7 @@ final class DictationController {
             if !engineActive {
                 activateEngine()
             }
-        case "apiKey", "openAIConfig", "providers", "asrProviderId", "llmProviderId":
+        case "apiKey", "openAIConfig", "providers", "asrProviderId", "llmProviderId", "oneStepAudioChat":
             transcriptionService.resetConnections()
             if SettingsStore().apiConfigured {
                 // Covers the "I'll add it later" onboarding path, where the

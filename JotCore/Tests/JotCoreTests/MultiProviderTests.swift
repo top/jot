@@ -20,7 +20,7 @@ final class MultiProviderTests: XCTestCase {
     private let defaults = UserDefaults.standard
     private let testKeys = [
         "apiProviders", "asrProviderId", "llmProviderId", "openAIConfig",
-        "smartCleanupPass", "asrModel", "llmModel"
+        "smartCleanupPass", "asrModel", "llmModel", "oneStepAudioChat"
     ]
 
     override func setUp() {
@@ -136,10 +136,21 @@ final class MultiProviderTests: XCTestCase {
             return (404, Data())
         }
 
+        let cafURL = try makeCAF()
+        defer { try? FileManager.default.removeItem(at: cafURL.deletingLastPathComponent()) }
+        let service = makeService(settings: settings, session: session)
+
+        let result = try await service.transcribe(audioURL: cafURL, durationSeconds: 0.1, context: DictationContext())
+        XCTAssertEqual(result.rawTranscript, "Hello world.")
+        XCTAssertTrue(requestedHosts.contains("api.asr.test"))
+        XCTAssertTrue(requestedHosts.contains("api.llm.test"))
+    }
+
+    // MARK: - One-step (chat/completions + input_audio)
+
+    private func makeCAF() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-
         let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
         buffer.frameLength = 1600
@@ -148,21 +159,105 @@ final class MultiProviderTests: XCTestCase {
         let writer = try CAFWriter(url: cafURL, format: format)
         try writer.write(buffer)
         writer.close()
+        return cafURL
+    }
 
-        let service = OpenAITranscriptionService(
-            settings: settings,
-            session: session,
-            apiKeyForProvider: { id in
-                if id == "asr-p" { return "asr-key" }
-                if id == "llm-p" { return "llm-key" }
-                return nil
+    private func makeService(settings: SettingsStore, session: URLSession) -> OpenAITranscriptionService {
+        OpenAITranscriptionService(settings: settings, session: session, apiKeyForProvider: { id in
+            id == "asr-p" ? "asr-key" : id == "llm-p" ? "llm-key" : nil
+        })
+    }
+
+    private func stubSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TestURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    /// Two providers; ASR slot gets `asrModel` (empty = not configured).
+    private func configureOneStep(asrModel: String) -> SettingsStore {
+        defaults.set(try! JSONEncoder().encode([APIProvider]()), forKey: "apiProviders")
+        let settings = SettingsStore()
+        settings.saveProvider(APIProvider(id: "asr-p", name: "ASR", baseURL: "https://api.asr.test/v1"))
+        settings.saveProvider(APIProvider(id: "llm-p", name: "LLM", baseURL: "https://api.llm.test/v1"))
+        settings.setASRProvider(id: "asr-p", model: asrModel)
+        settings.setLLMProvider(id: "llm-p", model: "omni-model")
+        settings.setOneStepAudioChat(true)
+        return settings
+    }
+
+    func testOneStepSendsAudioToChatModelOnly() async throws {
+        let settings = configureOneStep(asrModel: "")
+        var paths: [String] = []
+        TestURLProtocol.handler = { request in
+            paths.append(request.url!.host! + request.url!.path)
+            return (200, Data(#"{"choices":[{"message":{"content":"Meet at 3."}}]}"#.utf8))
+        }
+        let cafURL = try makeCAF()
+        defer { try? FileManager.default.removeItem(at: cafURL.deletingLastPathComponent()) }
+
+        let result = try await makeService(settings: settings, session: stubSession())
+            .transcribe(audioURL: cafURL, durationSeconds: 0.1, context: DictationContext())
+        XCTAssertEqual(paths, ["api.llm.test/v1/chat/completions"])
+        XCTAssertEqual(result.cleanedTranscript, "Meet at 3.")
+        XCTAssertEqual(result.rawTranscript, "Meet at 3.")
+        XCTAssertEqual(result.modelID, "omni-model")
+    }
+
+    func testOneStepFallsBackToTwoStepOnServerError() async throws {
+        let settings = configureOneStep(asrModel: "whisper")
+        TestURLProtocol.handler = { request in
+            if request.url?.host == "api.llm.test" { return (503, Data()) }
+            return (200, Data(#"{"text":"From ASR."}"#.utf8))
+        }
+        let cafURL = try makeCAF()
+        defer { try? FileManager.default.removeItem(at: cafURL.deletingLastPathComponent()) }
+
+        let result = try await makeService(settings: settings, session: stubSession())
+            .transcribe(audioURL: cafURL, durationSeconds: 0.1, context: DictationContext())
+        XCTAssertEqual(result.rawTranscript, "From ASR.")
+        XCTAssertEqual(result.modelID, "whisper")
+    }
+
+    func testOneStepConfigErrorIsSurfacedNotMaskedByFallback() async throws {
+        let settings = configureOneStep(asrModel: "whisper")
+        TestURLProtocol.handler = { request in
+            if request.url?.host == "api.llm.test" {
+                return (400, Data(#"{"error":{"message":"audio input not supported"}}"#.utf8))
             }
-        )
+            return (200, Data(#"{"text":"From ASR."}"#.utf8))
+        }
+        let cafURL = try makeCAF()
+        defer { try? FileManager.default.removeItem(at: cafURL.deletingLastPathComponent()) }
 
-        let result = try await service.transcribe(audioURL: cafURL, durationSeconds: 0.1, context: DictationContext())
-        XCTAssertEqual(result.rawTranscript, "Hello world.")
-        XCTAssertTrue(requestedHosts.contains("api.asr.test"))
-        XCTAssertTrue(requestedHosts.contains("api.llm.test"))
+        do {
+            _ = try await makeService(settings: settings, session: stubSession())
+                .transcribe(audioURL: cafURL, durationSeconds: 0.1, context: DictationContext())
+            XCTFail("expected badRequest")
+        } catch let error as TranscriptionError {
+            XCTAssertEqual(error, .badRequest("audio input not supported"))
+        }
+    }
+
+    func testApiConfiguredFollowsPipelineMode() {
+        let settings = configureOneStep(asrModel: "")
+        KeychainStore.saveAPIKey("k", forProviderId: "asr-p")
+        KeychainStore.saveAPIKey("k", forProviderId: "llm-p")
+        XCTAssertTrue(settings.apiConfigured, "one-step needs only the LLM slot")
+        settings.setOneStepAudioChat(false)
+        XCTAssertFalse(settings.apiConfigured, "two-step needs an ASR model")
+    }
+
+    func testAudioContentShapeAndAnswerGuard() {
+        let parts = OpenAIClient.audioContent(wavData: Data([1, 2, 3]), prompt: "P")
+        XCTAssertEqual(parts[0]["text"] as? String, "P")
+        let audio = parts[1]["input_audio"] as? [String: String]
+        XCTAssertEqual(audio?["data"], "AQID")
+        XCTAssertEqual(audio?["format"], "wav")
+        XCTAssertTrue(PromptV1.cleanupPrompt(raw: nil, tone: .neutral).hasSuffix("RAW: (the attached audio)\nCLEAN:"))
+
+        XCTAssertTrue(OpenAITranscriptionService.plausibleLength("Meet at 3.", durationSeconds: 1))
+        XCTAssertFalse(OpenAITranscriptionService.plausibleLength(String(repeating: "x", count: 500), durationSeconds: 2))
     }
 }
 
