@@ -26,7 +26,7 @@ final class PillHUDController {
 
     init() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 96),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 140),
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
@@ -107,8 +107,9 @@ private struct PillRootView: View {
     @ObservedObject var model: PillModel
 
     var body: some View {
-        VStack {
+        VStack(spacing: JotUI.Spacing.xs) {
             Spacer(minLength: 0)
+            TranscriptBubble(model: model)
             PillView(model: model)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)

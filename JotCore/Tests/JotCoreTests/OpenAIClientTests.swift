@@ -63,8 +63,8 @@ final class OpenAIClientTests: XCTestCase {
                     XCTAssertEqual(body["model"] as? String, "llm")
                     XCTAssertEqual(body["stream"] as? Bool, false)
                     let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
-                    XCTAssertEqual(messages, [["role": "user", "content": "Clean this."]])
-                    XCTAssertEqual(body.count, control == .none ? 3 : 4)
+                    XCTAssertEqual(messages, [["role": "system", "content": "Rules."], ["role": "user", "content": "<transcript>\nClean this.\n</transcript>"]])
+                    XCTAssertEqual(body.count, control == .none ? 4 : 5) // + temperature
                     switch control {
                     case .none:
                         XCTAssertNil(body["chat_template_kwargs"])
@@ -81,10 +81,42 @@ final class OpenAIClientTests: XCTestCase {
                 })
                 let config = OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm",
                     llmThinkingEnabled: enabled, llmThinkingControl: control)
-                let result = try await client.cleanup(prompt: "Clean this.", config: config, deadline: 2)
+                let result = try await client.cleanup(system: "Rules.", transcript: "Clean this.", config: config, maxTokens: nil, deadline: 2)
                 XCTAssertEqual(result, "Cleaned.")
             }
         }
+    }
+
+    /// Instructions, vocabulary and examples live in the system message; the
+    /// user turn is the tagged transcript and nothing else. One combined user
+    /// message made a small model echo the vocabulary and replay the examples.
+    func testCleanupSeparatesInstructionsFromTranscript() async throws {
+        let client = OpenAIClient(apiKey: "test-key", session: session { request in
+            let body = try Self.requestBody(request)
+            let messages = body["messages"] as? [[String: Any]] ?? []
+            XCTAssertEqual(messages.map { $0["role"] as? String }, ["system", "user"])
+            XCTAssertTrue((messages[0]["content"] as? String)?.contains("Ikologik") == true)
+            XCTAssertEqual(messages[1]["content"] as? String, "<transcript>\n我先把这两个文件单独发\n</transcript>")
+            XCTAssertEqual(body["temperature"] as? Int, 0)
+            XCTAssertEqual(body["max_tokens"] as? Int, 90)
+            return (200, Data(#"{"choices":[{"message":{"content":"我先把这两个文件单独发。"},"finish_reason":"stop"}]}"#.utf8))
+        })
+        let system = PromptV1.cleanupPrompt(tone: .neutral, vocabulary: ["Ikologik"])
+        _ = try await client.cleanup(system: system, transcript: "我先把这两个文件单独发",
+                                     config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm"),
+                                     maxTokens: 90, deadline: 2)
+    }
+
+    /// Reasoning tokens count against max_tokens, so thinking-on requests are not capped.
+    func testOutputBudgetSkippedWhenThinking() async throws {
+        let client = OpenAIClient(apiKey: "test-key", session: session { request in
+            XCTAssertNil(try Self.requestBody(request)["max_tokens"])
+            return (200, Data(#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#.utf8))
+        })
+        _ = try await client.cleanup(system: "Rules.", transcript: "x",
+            config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm",
+                                 llmThinkingEnabled: true, llmThinkingControl: .chatTemplate),
+            maxTokens: 90, deadline: 2)
     }
 
     func testRejectedThinkingControlDoesNotRetryWithoutIt() async throws {
@@ -96,8 +128,9 @@ final class OpenAIClientTests: XCTestCase {
             return (400, Data(#"{"error":{"message":"Unsupported thinking parameter"}}"#.utf8))
         })
         do {
-            _ = try await client.cleanup(prompt: "Clean this.",
-                config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm", llmThinkingControl: .chatTemplate), deadline: 2)
+            _ = try await client.cleanup(system: "Rules.", transcript: "Clean this.",
+                config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm", llmThinkingControl: .chatTemplate),
+                maxTokens: nil, deadline: 2)
             XCTFail("Expected rejection")
         } catch TranscriptionError.badRequest {
             XCTAssertEqual(requests, 1)

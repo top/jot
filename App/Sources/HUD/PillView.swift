@@ -54,10 +54,8 @@ struct PillView: View {
                 .padding(.vertical, 20) // stable panel hit area
 
         case .listening(let locked):
-            // Live mode: the pill grows to carry the words as they arrive. Capped
-            // and tail-anchored so a long dictation scrolls rather than pushing
-            // the panel past its bounds.
-            pillSurface(width: model.partial.isEmpty ? (locked ? 268 : 200) : 520) {
+            // The words ride in TranscriptBubble above; the pill stays compact.
+            pillSurface(width: locked ? 268 : 200) {
                 HStack(spacing: JotUI.Spacing.s) {
                     if locked {
                         Image(systemName: "lock.fill")
@@ -71,20 +69,6 @@ struct PillView: View {
                             .transition(.opacity)
                     }
                     WaveformView(level: model.level, processing: false)
-                    if !model.partial.isEmpty {
-                        Text(model.partial)
-                            .font(JotUI.TypeScale.labelSmall())
-                            .foregroundStyle(JotUI.Colors.onSurfaceVariant)
-                            .lineLimit(1)
-                            .truncationMode(.head) // the newest words matter most
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                            // The text changes at token cadence; animating each
-                            // change would make it jitter continuously.
-                            .animation(nil, value: model.partial)
-                            .accessibilityHidden(true) // VoiceOver must not read a moving guess
-                            // Sweeps once when the finished text lands.
-                            .geminiSweep(trigger: model.corrected)
-                    }
                     if locked {
                         stopButton
                     }
@@ -93,50 +77,14 @@ struct PillView: View {
             }
 
         case .processing:
-            // In live mode the sentence is already on screen, so keep it there.
-            // Swapping it for generic bars at key-up throws away the words the
-            // user just watched arrive AND removes the thing the correction is
-            // about to happen to — the sweep fires on text that is no longer
-            // rendered, so the moment is invisible. The batch path has no partial
-            // and still gets the bars, unchanged.
-            if model.partial.isEmpty {
-                pillSurface(width: model.slow ? 220 : 132) {
-                    HStack(spacing: JotUI.Spacing.s) {
-                        WaveformView(level: 0, processing: true)
-                        if model.slow {
-                            Text("Still working…")
-                                .font(JotUI.TypeScale.label())
-                                .foregroundStyle(JotUI.Colors.onSurfaceVariant)
-                                .transition(.opacity)
-                        }
-                    }
-                }
-            } else {
-                pillSurface(width: 520) {
-                    HStack(spacing: JotUI.Spacing.s) {
-                        // A small four-colour tick keeps "working" legible while
-                        // the sentence holds its place.
-                        WaveformView(level: 0, processing: true)
-                            .frame(width: 34)
-                        if model.correction.isEmpty {
-                            Text(model.partial)
-                                .font(JotUI.TypeScale.labelSmall())
-                                .foregroundStyle(JotUI.Colors.onSurfaceVariant)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                                .animation(nil, value: model.partial)
-                                .accessibilityHidden(true)
-                                .geminiSweep(trigger: model.corrected)
-                        } else {
-                            // The edit itself: fillers and self-corrections struck
-                            // out, then closed up. Keyed on the corrected text so a
-                            // second dictation restarts the beats rather than
-                            // reusing the previous view's finished state.
-                            CorrectionView(segments: model.correction)
-                                .id(model.corrected)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                        }
+            pillSurface(width: model.slow ? 220 : 132) {
+                HStack(spacing: JotUI.Spacing.s) {
+                    WaveformView(level: 0, processing: true)
+                    if model.slow {
+                        Text("Still working…")
+                            .font(JotUI.TypeScale.label())
+                            .foregroundStyle(JotUI.Colors.onSurfaceVariant)
+                            .transition(.opacity)
                     }
                 }
             }

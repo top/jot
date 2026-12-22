@@ -27,6 +27,20 @@ public enum WAVEncoder {
         case writeFailed(String)
     }
 
+    /// Wraps raw 16kHz mono Int16 LE samples (the live PCM sink's format) in a
+    /// 44-byte RIFF header — live segments never touch the disk.
+    public static func wav(pcm16kMono pcm: Data) -> Data {
+        var out = Data(capacity: 44 + pcm.count)
+        func ascii(_ s: String) { out.append(contentsOf: Array(s.utf8)) }
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+        ascii("RIFF"); u32(UInt32(36 + pcm.count)); ascii("WAVE")
+        ascii("fmt "); u32(16); u16(1); u16(1); u32(16_000); u32(32_000); u16(2); u16(16)
+        ascii("data"); u32(UInt32(pcm.count))
+        out.append(pcm)
+        return out
+    }
+
     public static func encode(cafURL: URL, wavURL: URL) throws -> Output {
         let started = Date()
         try? FileManager.default.removeItem(at: wavURL)

@@ -236,6 +236,17 @@ public struct SettingsStore: Sendable {
         Self.set(enabled, forKey: "oneStepAudioChat")
     }
 
+    /// Experimental: cut the recording at pauses and transcribe each piece while
+    /// the user is still talking (live text in the HUD, short wait at key-up).
+    /// Any failure falls back to uploading the whole recording.
+    public var experimentalLiveTranscription: Bool {
+        Self.defaults.bool(forKey: "experimentalLiveTranscription")
+    }
+
+    public func setExperimentalLiveTranscription(_ enabled: Bool) {
+        Self.set(enabled, forKey: "experimentalLiveTranscription")
+    }
+
     public func setAPIConfig(_ config: OpenAIConfig) {
         Self.set(["baseURL": config.baseURL, "asrModel": config.asrModel, "llmModel": config.llmModel,
                   "llmThinkingEnabled": config.llmThinkingEnabled ? "true" : "false",

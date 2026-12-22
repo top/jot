@@ -88,31 +88,34 @@ public enum TranscriptDiff {
         let key: String
     }
 
+    /// Whitespace-separated words; each CJK character is its own token (those
+    /// scripts have no spaces, so a whole sentence would otherwise be one
+    /// "word" and every edit would read as a rewrite). Punctuation right after
+    /// a CJK character rides along as its trailing text, like a space would.
     static func tokenize(_ text: String) -> [Token] {
         var tokens: [Token] = []
         var word = ""
         var trailing = ""
+        var wordIsCJK = false
+        func flush() {
+            if !word.isEmpty || !trailing.isEmpty {
+                tokens.append(Token(raw: word + trailing, key: normalize(word)))
+            }
+            word = ""; trailing = ""; wordIsCJK = false
+        }
         for character in text {
-            if character.isWhitespace {
-                if word.isEmpty { trailing.append(character) }
-                else { trailing.append(character) }
+            let cjk = SegmentedLiveTranscriber.isCJK(character)
+            if character.isWhitespace || (wordIsCJK && !cjk && !character.isLetter && !character.isNumber) {
+                if !word.isEmpty { trailing.append(character) } // leading whitespace dropped, as before
+            } else if cjk || wordIsCJK || !trailing.isEmpty {
+                flush()
+                word.append(character)
+                wordIsCJK = cjk
             } else {
-                if !trailing.isEmpty {
-                    if !word.isEmpty {
-                        tokens.append(Token(raw: word + trailing, key: normalize(word)))
-                        word = ""
-                    } else if var last = tokens.popLast() {
-                        last = Token(raw: last.raw + trailing, key: last.key)
-                        tokens.append(last)
-                    }
-                    trailing = ""
-                }
                 word.append(character)
             }
         }
-        if !word.isEmpty || !trailing.isEmpty {
-            tokens.append(Token(raw: word + trailing, key: normalize(word)))
-        }
+        flush()
         return tokens.filter { !$0.raw.isEmpty }
     }
 

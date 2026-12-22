@@ -47,6 +47,12 @@ public enum ValidationGate {
             s = s.replacingOccurrences(of: "```", with: "")
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        // The transcript is sent wrapped in <transcript> tags; some models echo them.
+        if s.hasPrefix("<transcript>") || s.hasSuffix("</transcript>") {
+            s = s.replacingOccurrences(of: "<transcript>", with: "")
+                .replacingOccurrences(of: "</transcript>", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         for label in ["CLEAN:", "Clean:", "Transcript:", "TRANSCRIPT:"] where s.hasPrefix(label) {
             s = String(s.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }

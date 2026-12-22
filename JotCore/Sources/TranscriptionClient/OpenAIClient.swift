@@ -74,35 +74,53 @@ public actor OpenAIClient {
         return try Self.extractTranscript(from: data)
     }
 
-    public func cleanup(prompt: String, config: OpenAIConfig, deadline: TimeInterval) async throws -> String {
-        try await chat(content: prompt, config: config, deadline: deadline)
+    /// `maxTokens`: an output budget sized to the input, so a model that starts
+    /// answering or rambling stops fast (finish_reason "length" → caller keeps
+    /// raw) instead of generating for half a minute.
+    public func cleanup(system: String, transcript: String, config: OpenAIConfig,
+                        maxTokens: Int?, deadline: TimeInterval) async throws -> String {
+        try await chat(messages: Self.messages(system: system, user: PromptV1.wrapTranscript(transcript)),
+                       config: config, maxTokens: maxTokens, deadline: deadline)
     }
 
     /// One-step mode: the audio rides inside a chat/completions request as an
     /// `input_audio` part, so one audio-capable chat model transcribes AND cleans.
-    public func transcribeAndClean(wavData: Data, prompt: String, config: OpenAIConfig, deadline: TimeInterval) async throws -> String {
-        try await chat(content: Self.audioContent(wavData: wavData, prompt: prompt), config: config, deadline: deadline)
+    public func transcribeAndClean(wavData: Data, system: String, config: OpenAIConfig,
+                                   maxTokens: Int?, deadline: TimeInterval) async throws -> String {
+        try await chat(messages: Self.messages(system: system, user: Self.audioContent(wavData: wavData)),
+                       config: config, maxTokens: maxTokens, deadline: deadline)
     }
 
-    static func audioContent(wavData: Data, prompt: String) -> [[String: Any]] {
-        [
-            ["type": "text", "text": prompt],
-            ["type": "input_audio", "input_audio": ["data": wavData.base64EncodedString(), "format": "wav"]],
-        ]
+    static func audioContent(wavData: Data) -> [[String: Any]] {
+        [["type": "input_audio", "input_audio": ["data": wavData.base64EncodedString(), "format": "wav"]]]
     }
 
-    private func chat(content: Any, config: OpenAIConfig, deadline: TimeInterval) async throws -> String {
-        let body = try JSONSerialization.data(withJSONObject: Self.chatPayload(content: content, config: config))
+    static func messages(system: String, user: Any) -> [[String: Any]] {
+        [["role": "system", "content": system], ["role": "user", "content": user]]
+    }
+
+    private func chat(messages: [[String: Any]], config: OpenAIConfig, maxTokens: Int?,
+                      deadline: TimeInterval) async throws -> String {
+        var payload = Self.chatPayload(messages: messages, config: config)
+        // Reasoning tokens count against max_tokens; with thinking on, a cap
+        // would cut the answer off, so only bound the no-thinking case.
+        if let maxTokens, !(config.llmThinkingEnabled && config.llmThinkingControl != .none) {
+            payload["max_tokens"] = maxTokens
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await post(path: "chat/completions", body: body, contentType: "application/json",
                                   config: config, model: config.llmModel, deadline: deadline)
         return try Self.extractCompletion(from: data)
     }
 
-    static func chatPayload(content: Any, config: OpenAIConfig) -> [String: Any] {
+    static func chatPayload(messages: [[String: Any]], config: OpenAIConfig) -> [String: Any] {
         var payload: [String: Any] = [
             "model": config.llmModel,
-            "messages": [["role": "user", "content": content]],
+            "messages": messages,
             "stream": false,
+            // Cleanup has one right answer; sampling only adds variance (the
+            // same prompt flipped between Chinese and an English translation).
+            "temperature": 0,
         ]
         switch config.llmThinkingControl {
         case .none:

@@ -423,6 +423,7 @@ struct ModelsPane: View {
     @State private var thinkingControl: LLMThinkingControl = .none
     @State private var cleanupPass: Bool = false
     @State private var oneStep: Bool = false
+    @State private var liveTranscription: Bool = false
     @State private var promptPresets: [PromptPreset] = []
     @State private var selectedPromptId: String = "general"
 
@@ -534,12 +535,23 @@ struct ModelsPane: View {
             .onChange(of: oneStep) { _, enabled in
                 settings.setOneStepAudioChat(enabled)
             }
+            Toggle("Live transcription (experimental)", isOn: $liveTranscription)
+                .onChange(of: liveTranscription) { _, enabled in
+                    settings.setExperimentalLiveTranscription(enabled)
+                }
         } header: {
             Text("Pipeline")
         } footer: {
-            Text(oneStep
-                ? "The LLM model below receives the audio directly (chat/completions + input_audio) and returns polished text in one request. It must accept audio input (e.g. gpt-audio, Gemini, Qwen-Omni, Voxtral on llama.cpp). If an ASR model is also set, it is used as a fallback on network errors."
-                : "A speech model transcribes, then an optional LLM pass polishes. Works with any OpenAI-compatible provider.")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(oneStep
+                    ? "The LLM model below receives the audio directly (chat/completions + input_audio) and returns polished text in one request. It must accept audio input (e.g. Qwen-Omni, Voxtral on llama.cpp or vLLM). If an ASR model is also set, it is used as a fallback on network errors."
+                    : "A speech model transcribes, then an optional LLM pass polishes. Works with any OpenAI-compatible provider.")
+                if liveTranscription {
+                    Text(oneStep
+                        ? "Live: speech is sent in pieces at your pauses while you talk, so text appears as you go and finishes sooner."
+                        : "Live: speech is sent in pieces at your pauses while you talk. With Text Polish on, the whole text is polished once at the end and the edit is shown.")
+                }
+            }
         }
     }
 
@@ -710,6 +722,7 @@ struct ModelsPane: View {
         thinkingControl = config.llmThinkingControl
         cleanupPass = settings.smartCleanupPassEnabled
         oneStep = settings.oneStepAudioChat
+        liveTranscription = settings.experimentalLiveTranscription
         promptPresets = settings.promptPresets
         selectedPromptId = settings.selectedPromptId
     }

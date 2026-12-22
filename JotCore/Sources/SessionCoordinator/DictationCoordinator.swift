@@ -182,7 +182,7 @@ public final class DictationCoordinator: ObservableObject {
     /// Returns a live session, or nil when live mode is off or unavailable.
     /// Injected so the coordinator never needs to know about sockets or keys,
     /// and so tests can drive every live failure mode with no network.
-    private let makeLiveSession: @MainActor () -> LiveTranscribing?
+    private let makeLiveSession: @MainActor (DictationContext) -> LiveTranscribing?
     private let recordingCapSeconds: TimeInterval
 
     public init(
@@ -193,7 +193,7 @@ public final class DictationCoordinator: ObservableObject {
         now: @escaping () -> Date = Date.init,
         noiseHandlingEnabled: @escaping @MainActor () -> Bool = { SettingsStore().experimentalNoiseHandling },
         secureInputActive: @escaping @MainActor () -> Bool = { SecureInput.isActive },
-        makeLiveSession: @escaping @MainActor () -> LiveTranscribing? = { nil },
+        makeLiveSession: @escaping @MainActor (DictationContext) -> LiveTranscribing? = { _ in nil },
         recordingCapSeconds: TimeInterval? = nil
     ) {
         self.audioFactory = audioFactory
@@ -385,7 +385,7 @@ public final class DictationCoordinator: ObservableObject {
         do {
             // Latched once, here: the user flipping the setting mid-dictation
             // must not produce a recording that is half streamed and half not.
-            let live = makeLiveSession()
+            let live = makeLiveSession(session?.context ?? DictationContext())
             liveSession = live
             liveActiveForSession = live != nil
 
@@ -662,7 +662,6 @@ public final class DictationCoordinator: ObservableObject {
                             cleaned: liveResult.cleanedTranscript
                         )
                         self.correctionSegments = diff.contains(where: \.isCut) ? diff : []
-                        self.partialTranscript = liveResult.cleanedTranscript
                         self.correctedTranscript = liveResult.cleanedTranscript
                         await self.completeTranscription(
                             sessionID: sessionID, outcome: liveResult, startedAt: finalizeStartedAt

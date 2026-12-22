@@ -50,13 +50,17 @@ struct CorrectionView: View {
     static var total: TimeInterval { markHold + collapse }
 
     var body: some View {
-        // The row keeps its natural width so the cut runs have a real width to
-        // collapse FROM — .fixedSize is what makes the close-up animate at all.
-        // But natural width on a long sentence is wider than the pill, and
-        // without a clip it draws straight out over the surface and past it.
-        // So: let the row size itself, then clip it to the pill and anchor it
-        // trailing, which keeps the newest words visible exactly like
-        // .truncationMode(.head) does for the plain text.
+        // Hug the sentence when it fits (the bubble then sizes to it); only a
+        // sentence wider than the bubble falls back to the clipped, faded row.
+        ViewThatFits(in: .horizontal) {
+            row.fixedSize(horizontal: true, vertical: false)
+            clippedRow
+        }
+    }
+
+    /// Natural width so the cut runs have a real width to collapse FROM, clipped
+    /// and trailing-anchored so the newest words stay visible.
+    private var clippedRow: some View {
         row
             .fixedSize(horizontal: true, vertical: false)
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -96,7 +100,7 @@ struct CorrectionView: View {
                 }
             }
         }
-        .font(JotUI.TypeScale.labelSmall())
+        .font(TranscriptBubble.font)
         .lineLimit(1)
         .onAppear { run() }
         // VoiceOver gets the finished sentence once, not a sequence of edits.

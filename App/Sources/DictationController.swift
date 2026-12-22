@@ -71,6 +71,11 @@ final class DictationController {
                     targetAppName: app?.localizedName,
                     targetPID: app?.processIdentifier
                 )
+            },
+            // Latched per dictation by the coordinator; nil = plain batch upload.
+            makeLiveSession: { context in
+                guard SettingsStore().experimentalLiveTranscription else { return nil }
+                return SegmentedLiveTranscriber.make(service: service, context: context)
             }
         )
     }
@@ -546,19 +551,12 @@ final class DictationController {
                 self.hud.model.corrected = text
                 self.hud.model.correction = self.coordinator.correctionSegments
                 // An edit needs longer on screen than a plain swap: the marked
-                // words have to be readable before they collapse.
+                // words have to be readable before they collapse, and the
+                // "Jot writes" line after them needs a beat of its own.
                 let hold = self.coordinator.correctionSegments.isEmpty
                     ? Self.correctionHold
-                    : CorrectionView.total + 0.35
+                    : CorrectionView.total + 1.0
                 self.correctionHoldUntil = Date().addingTimeInterval(hold)
-                // Clear it ourselves once the sweep has run, so the pill does not
-                // carry the last dictation's words into the next one.
-                DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
-                    guard let self, self.coordinator.partialTranscript.isEmpty else { return }
-                    self.hud.model.partial = ""
-                    self.hud.model.corrected = ""
-                    self.hud.model.correction = []
-                }
             }
             .store(in: &cancellables)
     }
@@ -591,6 +589,11 @@ final class DictationController {
             correctionDeferral?.cancel()
             correctionDeferral = nil
             correctionHoldUntil = .distantPast
+            // The bubble keeps the last dictation up through the success badge;
+            // a new session starts it clean.
+            hud.model.partial = ""
+            hud.model.corrected = ""
+            hud.model.correction = []
             sessionStartedAt = Date()
             earcons.play(.start)
             hud.repositionToActiveScreen() // follow the dictation display (audit L14)
