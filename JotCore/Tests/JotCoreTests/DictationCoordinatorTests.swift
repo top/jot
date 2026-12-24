@@ -70,6 +70,15 @@ final class DictationCoordinatorTests: XCTestCase {
         }
     }
 
+    final class FakeLive: LiveTranscribing, @unchecked Sendable {
+        let partials: AsyncStream<String>
+        let partialSink: AsyncStream<String>.Continuation
+        private(set) var aborted = false
+        init() { (partials, partialSink) = AsyncStream<String>.makeStream() }
+        nonisolated func enqueue(_ pcm: Data) {}
+        func abort() async { aborted = true; partialSink.finish() }
+    }
+
     private var capture: FakeCapture!
     private var inserter: FakeInserter!
     private var fakeNow = Date()
@@ -95,7 +104,8 @@ final class DictationCoordinatorTests: XCTestCase {
         transcription: FakeTranscription = FakeTranscription(),
         noiseHandling: Bool = false,
         secureInput: Bool = false,
-        recordingCapSeconds: TimeInterval? = nil
+        recordingCapSeconds: TimeInterval? = nil,
+        live: FakeLive? = nil
     ) -> DictationCoordinator {
         capture = FakeCapture()
         inserter = FakeInserter()
@@ -112,6 +122,7 @@ final class DictationCoordinatorTests: XCTestCase {
             // and a stuck loginwindow or Terminal's Secure Keyboard Entry would
             // fail every begin-a-session test for reasons unrelated to the code.
             secureInputActive: { secureInput },
+            makeLiveSession: { _ in live },
             recordingCapSeconds: recordingCapSeconds
         )
         lastCoordinator = coordinator
@@ -179,6 +190,25 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(c.state, .done(.inserted))
         XCTAssertEqual(inserter.insertedText, "clean")
         XCTAssertEqual(c.lastResult, "clean")
+    }
+
+    /// The live preview is cut at pauses ("就是。当前。") and must never be what
+    /// lands: the final text comes from the whole recording.
+    func testLivePreviewNeverBecomesTheResult() async {
+        let live = FakeLive()
+        let c = makeCoordinator(live: live)
+        c.handle(.begin)
+        await pump()
+        XCTAssertNotNil(capture.pcmSink, "preview is fed the mic stream")
+        live.partialSink.yield("就是。当前。")
+        await pump()
+        XCTAssertEqual(c.partialTranscript, "就是。当前。")
+
+        c.handle(.finalize)
+        await settle()
+        XCTAssertTrue(live.aborted, "preview stops at key-up")
+        XCTAssertEqual(c.state, .done(.inserted))
+        XCTAssertEqual(inserter.insertedText, "clean")
     }
 
     func testLockInMarksHandsFree() async {

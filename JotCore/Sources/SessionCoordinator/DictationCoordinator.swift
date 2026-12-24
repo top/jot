@@ -113,12 +113,9 @@ public final class DictationCoordinator: ObservableObject {
             Task { await live.abort() }
         }
     }
-    /// The socket for the CURRENT session, if live mode is on and it opened.
+    /// The live preview for the CURRENT session, if live mode is on.
     /// Never outlives `session` — see the `didSet` above.
     private var liveSession: LiveTranscribing?
-    /// Latched at key-down, not read per-use: the user toggling the setting
-    /// mid-dictation must not make one recording half-live.
-    private var liveActiveForSession = false
     /// The words the model currently thinks it heard. Display only — never
     /// inserted, never stored. Cleared whenever a session ends so a fast second
     /// dictation cannot show the previous one's tail.
@@ -384,19 +381,13 @@ public final class DictationCoordinator: ObservableObject {
         }
         do {
             // Latched once, here: the user flipping the setting mid-dictation
-            // must not produce a recording that is half streamed and half not.
+            // must not start a preview halfway through a recording.
             let live = makeLiveSession(session?.context ?? DictationContext())
             liveSession = live
-            liveActiveForSession = live != nil
 
             var sink: (@Sendable (Data) -> Void)?
             if let live {
                 sink = { [weak live] pcm in live?.enqueue(pcm) }
-                // Deliberately not awaited. Key-down must not wait on a socket —
-                // a slow handshake would delay the mic, which is the one thing
-                // that actually loses words. Audio accumulates in the ring
-                // meanwhile, and a handshake that never lands simply means
-                // finish() returns nil and the upload runs as it always has.
                 partialPump?.cancel()
                 partialPump = Task { [weak self] in
                     for await text in live.partials {
@@ -407,12 +398,6 @@ public final class DictationCoordinator: ObservableObject {
                         guard self.session?.id == sessionID else { return }
                         self.lastInterim = text
                         self.partialTranscript = text
-                    }
-                }
-                Task { [weak self] in
-                    do { try await live.begin() } catch {
-                        Log.transcription.info("live session did not open (\(error)) — this dictation uploads instead")
-                        await MainActor.run { self?.liveActiveForSession = false }
                     }
                 }
             }
@@ -639,46 +624,22 @@ public final class DictationCoordinator: ObservableObject {
         inFlightTask = Task { [weak self] in
             guard let self else { return }
             do {
-                // Live first, when it is on. Inside this task on purpose: Esc
-                // cancels inFlightTask, so a live finish outside it would be
-                // invisible to cancellation and keep running after the user
-                // gave up.
-                if self.liveActiveForSession, let live = self.liveSession {
-                    let liveResult = await live.finish(
-                        deadline: TimeoutPolicy.liveFinal,
-                        framesWritten: result.framesWritten
-                    )
-                    guard !Task.isCancelled else { return }
-                    if let liveResult {
-                        // Show the finished text in place of the guess before the
-                        // pill moves on. This is the beat the landing page sells:
-                        // the sentence visibly becomes the polished one.
-                        // Show what the model took out, not just what it kept.
-                        // Only when there is a real edit to show: an empty result
-                        // means nothing was removed, or the texts could not be
-                        // aligned, and either way the HUD just shows the sentence.
-                        let diff = TranscriptDiff.segments(
-                            verbatim: self.lastInterim,
-                            cleaned: liveResult.cleanedTranscript
-                        )
-                        self.correctionSegments = diff.contains(where: \.isCut) ? diff : []
-                        self.correctedTranscript = liveResult.cleanedTranscript
-                        await self.completeTranscription(
-                            sessionID: sessionID, outcome: liveResult, startedAt: finalizeStartedAt
-                        )
-                        return
-                    }
-                    // nil means the stream was not clean — dropped audio, a dead
-                    // socket, no final in time. The CAF has been accumulating the
-                    // whole time, so this costs latency and nothing else.
-                    Log.transcription.info("live result unusable — uploading the recording instead")
-                }
+                // The preview has done its job; stop it before the final
+                // upload so its last segment requests don't compete with it.
+                await self.liveSession?.abort()
                 let outcome = try await self.transcription.transcribe(
                     audioURL: FileLayout.audioCAF(in: session.folder),
                     durationSeconds: result.durationSeconds,
                     context: session.context
                 )
                 guard !Task.isCancelled else { return }
+                if !self.lastInterim.isEmpty {
+                    // The bubble showed the preview; now show how the final text
+                    // differs from it before it lands.
+                    let diff = TranscriptDiff.segments(verbatim: self.lastInterim, cleaned: outcome.cleanedTranscript)
+                    self.correctionSegments = diff.contains(where: \.isCut) ? diff : []
+                    self.correctedTranscript = outcome.cleanedTranscript
+                }
                 await self.completeTranscription(sessionID: sessionID, outcome: outcome, startedAt: finalizeStartedAt)
             } catch {
                 guard !Task.isCancelled else { return }

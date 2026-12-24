@@ -261,24 +261,27 @@ final class MultiProviderTests: XCTestCase {
         XCTAssertFalse(OpenAITranscriptionService.plausibleLength(String(repeating: "x", count: 500), durationSeconds: 2))
     }
 
-    // MARK: - Live (segmented)
+    // MARK: - Live preview (segmented)
 
-    private func runLive(_ settings: SettingsStore, recordedBytesOffset: Int = 0) async -> (TranscriptionResult?, String?) {
+    /// Feeds speech/pause pairs, waits for the `expected` preview, then stops it.
+    /// (Partials keep only the newest value, so waiting on a count could hang.)
+    private func runPreview(_ settings: SettingsStore, utterances: Int, expected: String) async -> [String] {
         let service = makeService(settings: settings, session: stubSession())
         let live = SegmentedLiveTranscriber.make(service: service, context: DictationContext())!
-        var bytes = 0
-        for part in [SpeechSegmenterTests.chunks(seconds: 4, amplitude: 8_000),
-                     SpeechSegmenterTests.chunks(seconds: 1, amplitude: 0),
-                     SpeechSegmenterTests.chunks(seconds: 2, amplitude: 8_000)] {
-            for chunk in part { live.enqueue(chunk); bytes += chunk.count }
+        for _ in 0..<utterances {
+            for chunk in SpeechSegmenterTests.chunks(seconds: 4, amplitude: 8_000) { live.enqueue(chunk) }
+            for chunk in SpeechSegmenterTests.chunks(seconds: 1, amplitude: 0) { live.enqueue(chunk) }
         }
-        let result = await live.finish(deadline: 6, framesWritten: Int64((bytes + recordedBytesOffset) / 2))
-        var lastPartial: String?
-        for await partial in live.partials { lastPartial = partial }
-        return (result, lastPartial)
+        var seen: [String] = []
+        for await partial in live.partials {
+            seen.append(partial)
+            if partial == expected { break }
+        }
+        await live.abort()
+        return seen
     }
 
-    func testLiveTwoStepPolishesJoinedSegmentsOnce() async {
+    func testPreviewShowsSegmentsAndNeverPolishes() async {
         let settings = configureOneStep(asrModel: "whisper")
         settings.setOneStepAudioChat(false)
         settings.setSmartCleanupPass(true)
@@ -289,48 +292,23 @@ final class MultiProviderTests: XCTestCase {
                 return (200, Data((asrCalls == 1 ? #"{"text":"um so the meeting is at two"}"# : #"{"text":"on thursday"}"#).utf8))
             }
             llmCalls += 1
-            return (200, Data(#"{"choices":[{"message":{"content":"The meeting is at 2 on Thursday."}}]}"#.utf8))
+            return (200, Data(#"{"choices":[{"message":{"content":"x"}}]}"#.utf8))
         }
-        let (result, partial) = await runLive(settings)
-        XCTAssertEqual(asrCalls, 2)
-        XCTAssertEqual(llmCalls, 1, "one polish over the whole text, not per segment")
-        XCTAssertEqual(result?.rawTranscript, "um so the meeting is at two on thursday")
-        XCTAssertEqual(result?.cleanedTranscript, "The meeting is at 2 on Thursday.")
-        XCTAssertEqual(result?.modelID, "whisper+omni-model")
-        XCTAssertEqual(partial, "um so the meeting is at two on thursday")
+        let seen = await runPreview(settings, utterances: 2, expected: "um so the meeting is at two on thursday")
+        XCTAssertEqual(seen.last, "um so the meeting is at two on thursday")
+        XCTAssertEqual(llmCalls, 0, "polish runs once, on the whole recording — never on the preview")
     }
 
-    func testLiveOneStepJoinsPolishedSegments() async {
-        let settings = configureOneStep(asrModel: "")
-        var calls = 0
-        TestURLProtocol.handler = { request in
-            calls += 1
-            XCTAssertEqual(request.url?.path, "/v1/chat/completions")
-            return (200, Data((calls == 1 ? #"{"choices":[{"message":{"content":"今天开会。"}}]}"# : #"{"choices":[{"message":{"content":"下午三点"}}]}"#).utf8))
-        }
-        let (result, _) = await runLive(settings)
-        XCTAssertEqual(result?.cleanedTranscript, "今天开会。下午三点")
-        XCTAssertEqual(result?.rawTranscript, result?.cleanedTranscript)
-    }
-
-    func testLiveSegmentFailureFallsBackToBatch() async {
+    func testPreviewSurvivesAFailedSegment() async {
         let settings = configureOneStep(asrModel: "whisper")
         settings.setOneStepAudioChat(false)
         var asrCalls = 0
         TestURLProtocol.handler = { _ in
             asrCalls += 1
-            return asrCalls == 1 ? (200, Data(#"{"text":"first"}"#.utf8)) : (400, Data(#"{"error":{"message":"bad"}}"#.utf8))
+            return asrCalls == 1 ? (400, Data(#"{"error":{"message":"bad"}}"#.utf8)) : (200, Data(#"{"text":"second"}"#.utf8))
         }
-        let (result, _) = await runLive(settings)
-        XCTAssertNil(result, "nil hands the full recording to the batch path")
-    }
-
-    func testLiveRefusesIncompleteStream() async {
-        let settings = configureOneStep(asrModel: "whisper")
-        settings.setOneStepAudioChat(false)
-        TestURLProtocol.handler = { _ in (200, Data(#"{"text":"words"}"#.utf8)) }
-        let (result, _) = await runLive(settings, recordedBytesOffset: 3_200)
-        XCTAssertNil(result, "disk holds audio the stream never saw")
+        let seen = await runPreview(settings, utterances: 2, expected: "second")
+        XCTAssertEqual(seen.first, "second", "a missed preview segment doesn't stop the next one")
     }
 }
 
