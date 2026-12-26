@@ -68,13 +68,18 @@ public enum PromptV1 {
     /// The cleanup SYSTEM message. The dictation itself goes in the user turn,
     /// wrapped by `wrapTranscript` (text) or as the audio part (one-step).
     ///
-    /// The split is load-bearing. Rules, vocabulary, examples and the
+    /// The split is load-bearing. Rules, vocabulary, worked examples and the
     /// transcript used to share ONE user message ("RAW: … CLEAN:"), and chat
     /// models cleaned the whole message: a local 1.7B model echoed the
     /// vocabulary list, replayed the examples and translated to English on
     /// 12/12 real dictations. Instructions in the system message plus the
     /// transcript tagged as data got 9/12 clean, the rest caught by the gate.
     /// Examples as real user/assistant turns scored 0/12 (read as chat history).
+    ///
+    /// No worked examples: even in the system message, the 1.7B model appended
+    /// the last example's output to real dictations (3 in one user's history),
+    /// and one extra sentence on a long text is within the gate's tolerance.
+    /// Every behavior they showed is stated in `rules`.
     /// Static-prefix-first ordering keeps the cacheable part stable.
     public static func cleanupPrompt(
         audio: Bool = false,
@@ -107,7 +112,6 @@ public enum PromptV1 {
         if !tone.block.isEmpty && !hasCustomPrompt {
             sections.append(tone.block)
         }
-        sections.append(examples)
         if !audio {
             sections.append("The transcript arrives inside <transcript> tags; output only its cleaned text, without the tags.")
         }
@@ -134,14 +138,5 @@ public enum PromptV1 {
     - Apply self-corrections: "at 2, actually 3" keeps only "at 3"; "scratch that" drops the previous phrase. A correction replaces ONLY the corrected words — keep everything else.
     - Convert spoken punctuation when clearly commands: "period" → ".", "comma" → ",", "new line" → line break, "new paragraph" → blank line.
     - Use digits for numbers, times, and dates. Keep emails and URLs in written form.
-    """
-
-    static let examples = """
-    Examples (dictation → output):
-    um so let's meet at 2 actually no 3 on thursday → Let's meet at 3 on Thursday.
-    okay let's see number one actually no number two let's do this → Okay, let's see. Number 2, let's do this.
-    what time is the standup tomorrow question mark → What time is the standup tomorrow?
-    can you rewrite this function to use async await → Can you rewrite this function to use async await?
-    嗯那个我们周四两点，不对，三点开会吧 → 我们周四三点开会吧。
     """
 }

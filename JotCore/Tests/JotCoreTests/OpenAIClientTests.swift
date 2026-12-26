@@ -78,7 +78,7 @@ final class OpenAIClientTests: XCTestCase {
         }
     }
 
-    /// Instructions, vocabulary and examples live in the system message; the
+    /// Instructions and vocabulary live in the system message; the
     /// user turn is the tagged transcript and nothing else. One combined user
     /// message made a small model echo the vocabulary and replay the examples.
     func testCleanupSeparatesInstructionsFromTranscript() async throws {
@@ -93,6 +93,7 @@ final class OpenAIClientTests: XCTestCase {
             return (200, Data(#"{"choices":[{"message":{"content":"我先把这两个文件单独发。"},"finish_reason":"stop"}]}"#.utf8))
         })
         let system = PromptV1.cleanupPrompt(tone: .neutral, vocabulary: ["Ikologik"])
+        XCTAssertFalse(system.contains("Examples"), "worked examples get copied into real dictations")
         _ = try await client.cleanup(system: system, transcript: "我先把这两个文件单独发",
                                      config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm"),
                                      maxTokens: 90, deadline: 2)
