@@ -61,4 +61,10 @@ final class ReplacementEngineTests: XCTestCase {
         let out = ReplacementEngine.apply([rule("amar", "Ammaar")], to: "amar told amar's team")
         XCTAssertEqual(out, "Ammaar told Ammaar's team")
     }
+
+    func testMatchesInsideChineseSentences() {
+        XCTAssertEqual(ReplacementEngine.apply([.init(wrong: "杰森", right: "Jason")], to: "我和杰森开会"), "我和Jason开会")
+        XCTAssertEqual(ReplacementEngine.apply([.init(wrong: "cooper netties", right: "Kubernetes")], to: "我们用cooper netties部署"), "我们用Kubernetes部署")
+        XCTAssertEqual(ReplacementEngine.apply([.init(wrong: "cat", right: "dog")], to: "concatenate"), "concatenate")
+    }
 }

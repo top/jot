@@ -30,15 +30,6 @@ final class OpenAIClientTests: XCTestCase {
 
     override func tearDown() { MockProtocol.handler = nil }
 
-    func testCleanupDeadlineIsSixtySeconds() {
-        for control in LLMThinkingControl.allCases {
-            for enabled in [false, true] {
-                let config = OpenAIConfig(llmThinkingEnabled: enabled, llmThinkingControl: control)
-                XCTAssertEqual(OpenAITranscriptionService.cleanupDeadline(for: config), 60)
-            }
-        }
-    }
-
     private static func requestBody(_ request: URLRequest) throws -> [String: Any] {
         var data = request.httpBody ?? Data()
         if request.httpBody == nil, let stream = request.httpBodyStream {
@@ -195,7 +186,7 @@ final class OpenAIClientTests: XCTestCase {
 
     private func withIsolatedTranscriptionSettings(_ body: (SettingsStore) async throws -> Void) async throws {
         let defaults = UserDefaults.standard
-        let keys = ["apiProviders", "asrProviderId", "llmProviderId", "openAIConfig", "smartCleanupPass", "gateTrips", "dictionaryEntries"]
+        let keys = ["apiProviders", "asrProviderId", "llmProviderId", "openAIConfig", "smartCleanupPass", "dictionaryEntries"]
         let original = keys.map { defaults.object(forKey: $0) }
         defer { for (key, value) in zip(keys, original) { defaults.set(value, forKey: key) } }
         for key in keys { defaults.removeObject(forKey: key) }
@@ -436,5 +427,15 @@ final class OpenAIClientTests: XCTestCase {
         let service = OpenAITranscriptionService()
         service.resetConnections(forProviderId: "default")
         service.resetConnections()
+    }
+
+    /// Local servers need no key: no Authorization header, not an error.
+    func testKeylessRequestOmitsAuthorization() async throws {
+        let client = OpenAIClient(apiKey: "", session: session { request in
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return (200, Data(#"{"text":"hi"}"#.utf8))
+        })
+        let text = try await client.transcribe(wavData: Data(), config: OpenAIConfig(baseURL: "http://localhost:8000/v1", asrModel: "asr"), vocabulary: [], deadline: 5)
+        XCTAssertEqual(text, "hi")
     }
 }

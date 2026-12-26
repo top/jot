@@ -104,7 +104,7 @@ public enum TranscriptDiff {
             word = ""; trailing = ""; wordIsCJK = false
         }
         for character in text {
-            let cjk = SegmentedLiveTranscriber.isCJK(character)
+            let cjk = isCJK(character)
             if character.isWhitespace || (wordIsCJK && !cjk && !character.isLetter && !character.isNumber) {
                 if !word.isEmpty { trailing.append(character) } // leading whitespace dropped, as before
             } else if cjk || wordIsCJK || !trailing.isEmpty {
@@ -117,6 +117,11 @@ public enum TranscriptDiff {
         }
         flush()
         return tokens.filter { !$0.raw.isEmpty }
+    }
+
+    private static func isCJK(_ c: Character) -> Bool {
+        guard let scalar = c.unicodeScalars.first else { return false }
+        return scalar.properties.isIdeographic || (0x3040...0x30FF).contains(scalar.value)
     }
 
     static func normalize(_ word: String) -> String {

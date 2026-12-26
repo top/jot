@@ -13,7 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Builds an ad-hoc-signed universal app and an unnotarized ZIP.
+# Builds a universal app and an unnotarized ZIP.
+#
+# JOT_SIGN_IDENTITY: a codesigning identity from your keychain. Use the same one
+# for every published release: macOS ties the Accessibility grant to it, and an
+# ad-hoc build (the default) looks like a new app each time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,8 +38,9 @@ env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=a
     CODE_SIGNING_ALLOWED=NO DEVELOPMENT_TEAM= \
     ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO
 
-echo "▸ Ad-hoc signing"
-codesign --force --sign - --entitlements App/Jot.entitlements "$APP_PATH"
+SIGN_IDENTITY="${JOT_SIGN_IDENTITY:--}"
+echo "▸ Signing ($SIGN_IDENTITY)"
+codesign --force --sign "$SIGN_IDENTITY" --entitlements App/Jot.entitlements "$APP_PATH"
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 echo "▸ Building ZIP"

@@ -84,21 +84,26 @@ public enum ValidationGate {
         }
         guard !rawWords.isEmpty else { return .ok }
 
-        let ratio = Double(cleanWords.count) / Double(rawWords.count)
+        // Length in CHARACTERS, not words: Chinese has no spaces, so a "word"
+        // count there is really a punctuation count, and adding commas read as
+        // tripling the text.
+        let rawText = normalize(raw), cleanText = normalize(cleaned)
+        let rawLength = letters(rawText).count
+        let ratio = Double(letters(cleanText).count) / Double(rawLength)
         // Expansion is most dangerous on short raws (hallucinated content), so the
         // upper bound kicks in early; shrink is legitimate (filler/self-correction
         // collapse), so the lower bound only applies to longer raws.
-        if rawWords.count >= 3, ratio > maxLengthRatio {
+        if rawLength >= 12, ratio > maxLengthRatio {
             return .fail("expansion_ratio_\(String(format: "%.2f", ratio))")
         }
-        if rawWords.count >= 6, ratio < minLengthRatio {
+        if rawLength >= 24, ratio < minLengthRatio {
             return .fail("shrink_ratio_\(String(format: "%.2f", ratio))")
         }
 
         let rawSet = Set(rawWords)
         let contained = cleanWords.filter { rawSet.contains($0) }.count
         let containment = Double(contained) / Double(cleanWords.count)
-        let trigram = trigramSimilarity(normalize(raw), normalize(cleaned))
+        let trigram = trigramSimilarity(rawText, cleanText)
         // Reject only when BOTH content signals diverge — cleanup legitimately
         // rewrites number words and punctuation words, hurting each individually.
         if containment < minContainment && trigram < minTrigramSimilarity {
@@ -144,8 +149,13 @@ public enum ValidationGate {
         return Double(intersection) / Double(min(ta.count, tb.count))
     }
 
+    /// What was said, without the spacing and punctuation a cleanup may add.
+    private static func letters(_ s: String) -> [Character] {
+        s.filter { $0.isLetter || $0.isNumber }
+    }
+
     private static func trigrams(_ s: String) -> Set<String> {
-        let chars = Array(s.filter { !$0.isWhitespace })
+        let chars = letters(s)
         guard chars.count >= 3 else { return chars.isEmpty ? [] : [String(chars)] }
         var set = Set<String>()
         for i in 0...(chars.count - 3) {

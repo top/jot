@@ -7,10 +7,6 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
     private let lock = NSLock()
     private var sessionsByProvider: [String: URLSession] = [:]
 
-    static func cleanupDeadline(for config: OpenAIConfig) -> TimeInterval {
-        60
-    }
-
     public init(
         settings: SettingsStore = SettingsStore(),
         session: URLSession? = nil,
@@ -88,8 +84,8 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
         let spellings: [(wrong: String, right: String)]
         let rules: [ReplacementEngine.Rule]
 
-        var asrReady: Bool { asr.config.isConfigured && !asr.key.isEmpty }
-        var llmReady: Bool { llm.config.endpoint != nil && !llm.key.isEmpty }
+        var asrReady: Bool { asr.config.isConfigured }
+        var llmReady: Bool { llm.config.endpoint != nil }
         /// The path this pipeline will actually take is usable.
         public var isReady: Bool { oneStep ? llmReady : asrReady }
         var twoStepModelID: String { asr.config.asrModel }
@@ -190,7 +186,7 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
         let response = try await client.transcribeAndClean(
             wavData: wav, system: system, config: p.llm.config,
             maxTokens: Self.outputTokenBudget(chars: Self.maxTranscriptChars(durationSeconds: seconds)),
-            deadline: TimeoutPolicy.overallDeadline(audioDuration: seconds) + Self.cleanupDeadline(for: p.llm.config))
+            deadline: TimeoutPolicy.overallDeadline(audioDuration: seconds) + TimeoutPolicy.cleanup)
         let text = ValidationGate.stripArtifacts(response)
         guard !text.isEmpty else { throw TranscriptionError.emptyTranscript }
         guard Self.plausibleLength(text, durationSeconds: seconds) else {
@@ -203,7 +199,7 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
     /// failed, or rejected by the ValidationGate). Only cancellation throws.
     func polish(raw: String, pipeline p: Pipeline, tone: PromptV1.ToneCategory) async throws -> String? {
         guard p.llmReady else {
-            Log.transcription.info("LLM provider key or endpoint missing; skipping text cleanup")
+            Log.transcription.info("LLM endpoint missing; skipping text cleanup")
             return nil
         }
         let started = Date()
@@ -212,16 +208,12 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
         do {
             let response = try await OpenAIClient(apiKey: p.llm.key, session: session(forProviderId: p.llm.providerId))
                 .cleanup(system: system, transcript: raw, config: p.llm.config,
-                         maxTokens: Self.outputTokenBudget(chars: raw.count), deadline: Self.cleanupDeadline(for: p.llm.config))
+                         maxTokens: Self.outputTokenBudget(chars: raw.count), deadline: TimeoutPolicy.cleanup)
             Log.transcription.notice("LLM polish in \(Self.elapsed(since: started), privacy: .public)")
             let candidate = ValidationGate.stripArtifacts(response)
             let verdict = ValidationGate.validate(raw: raw, cleaned: candidate)
             if verdict.accepted { return candidate }
             Log.transcription.notice("LLM polish rejected by gate (\(String(describing: verdict), privacy: .public)); keeping raw")
-            if settings.recordGateTrip() >= 3 {
-                settings.setSmartCleanupPass(false)
-                NotificationCenter.default.post(name: .gtSmartFormattingAutoDegraded, object: nil)
-            }
             return nil
         } catch is CancellationError {
             throw CancellationError()

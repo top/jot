@@ -127,4 +127,23 @@ final class ValidationGateTests: XCTestCase {
         XCTAssertEqual(ValidationGate.trigramSimilarity("hello world", "hello world"), 1.0)
         XCTAssertLessThan(ValidationGate.trigramSimilarity("hello world", "completely different text"), 0.3)
     }
+
+    /// Chinese has no spaces: adding punctuation must not read as expansion.
+    func testAcceptsPunctuationAddedToChinese() {
+        for (raw, cleaned) in [
+            ("我觉得这个方案可以 但是我们需要先确认一下接口的问题然后再开始开发如果来不及的话就下周再说吧 你看怎么样",
+             "我觉得这个方案可以，但是，我们需要先确认一下接口的问题，然后再开始开发。如果来不及的话，就下周再说吧。你看怎么样？"),
+            ("好的我明天去", "好的，我明天去。"),
+        ] {
+            let verdict = ValidationGate.validate(raw: raw, cleaned: cleaned)
+            XCTAssertTrue(verdict.accepted, verdict.reason ?? "")
+        }
+    }
+
+    func testRejectsChineseAnswerInsteadOfCleanup() {
+        XCTAssertFalse(ValidationGate.validate(
+            raw: "帮我写一个排序函数然后解释一下它的复杂度",
+            cleaned: "当然可以！以下是快速排序的实现，平均时间复杂度为 O(n log n)，最坏情况是平方级，空间开销取决于递归深度。"
+        ).accepted)
+    }
 }

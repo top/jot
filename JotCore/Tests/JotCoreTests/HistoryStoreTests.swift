@@ -70,4 +70,61 @@ final class HistoryStoreTests: XCTestCase {
         store.reindex(recordingsRoot: recordings)
         XCTAssertEqual(store.allIDsForTesting(), [kept.id.uuidString])
     }
+
+    func testWordCountHandlesChinese() {
+        XCTAssertEqual("Let's meet at 3.".wordCount, 4)
+        XCTAssertGreaterThan("我们明天下午开会讨论方案".wordCount, 3)
+    }
+}
+
+@MainActor
+final class RetryQueueTests: XCTestCase {
+    private struct Service: TranscriptionServicing {
+        func transcribe(audioURL: URL, durationSeconds: Double, context: DictationContext) async throws -> TranscriptionResult {
+            if durationSeconds == 99 { throw TranscriptionError.network("http_500") }
+            return TranscriptionResult(rawTranscript: "ok", cleanedTranscript: "ok", modelID: "t")
+        }
+    }
+
+    private var root: URL!
+    private var store: HistoryStore!
+    private var queue: RetryQueue!
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("RetryQueueTests-\(UUID().uuidString)", isDirectory: true)
+        store = try HistoryStore(databaseURL: root.appendingPathComponent("history.sqlite"))
+        queue = RetryQueue(store: store, transcription: Service())
+    }
+
+    override func tearDown() { try? FileManager.default.removeItem(at: root) }
+
+    private func addSession(_ status: SessionMeta.Status, at seconds: Double, duration: Double) throws -> URL {
+        var meta = SessionMeta(id: UUID(), startedAt: Date(timeIntervalSince1970: seconds), status: status)
+        meta.audioDurationSeconds = duration
+        let folder = root.appendingPathComponent(meta.id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        meta.write(to: folder)
+        try Data([1]).write(to: FileLayout.audioCAF(in: folder))
+        store.upsert(meta: meta, folder: folder)
+        return folder
+    }
+
+    func testRowTheServerRejectsDoesNotBlockTheRest() async throws {
+        let bad = try addSession(.queuedForRetry, at: 1, duration: 99)
+        let good = try addSession(.queuedForRetry, at: 2, duration: 5)
+        await queue.drain()
+        XCTAssertEqual(store.retryableRecords().count, 2, "service may be down: keep the queue as it is")
+        await queue.drain(serviceIsUp: true)
+        XCTAssertEqual(SessionMeta.read(from: bad)?.status, .failed)
+        XCTAssertEqual(SessionMeta.read(from: good)?.status, .recovered)
+    }
+
+    func testInterruptedSessionIsRecoveredButALiveOneIsLeftAlone() async throws {
+        let crashed = try addSession(.recording, at: 1, duration: 5)
+        let live = try addSession(.recording, at: 100, duration: 5)
+        queue.requeueInterrupted(before: Date(timeIntervalSince1970: 50))
+        await queue.drain()
+        XCTAssertEqual(SessionMeta.read(from: crashed)?.status, .recovered)
+        XCTAssertEqual(SessionMeta.read(from: live)?.status, .recording)
+    }
 }

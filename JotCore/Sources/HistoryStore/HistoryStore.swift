@@ -317,8 +317,7 @@ public final class HistoryStore: @unchecked Sendable {
             var speech = 0.0
             for row in rows {
                 let text: String = row["cleanedTranscript"] ?? ""
-                // Whitespace-aware split (newlines count too — audit L29).
-                let count = text.split(whereSeparator: \.isWhitespace).count
+                let count = text.wordCount
                 words += count
                 if let duration: Double = row["durationSeconds"], duration > 0 {
                     timedWords += count

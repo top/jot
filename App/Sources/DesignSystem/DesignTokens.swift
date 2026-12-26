@@ -26,8 +26,6 @@ enum JotUI {
         // Accent
         static let primary = dyn(light: 0x0B57D0, dark: 0xA8C7FA)
         static let onPrimary = dyn(light: 0xFFFFFF, dark: 0x062E6F)
-        static let primaryContainer = dyn(light: 0xD3E3FD, dark: 0x0842A0)
-        static let onPrimaryContainer = dyn(light: 0x041E49, dark: 0xD3E3FD)
 
         // Surfaces (never pure black)
         static let surface = dyn(light: 0xFFFFFF, dark: 0x1E1F20)
@@ -51,7 +49,6 @@ enum JotUI {
         static let gGreen = Color(hex: 0x34A853)
         static let brandQuad: [Color] = [gBlue, gRed, gYellow, gGreen]
         /// The classic "AI shimmer" — appears exclusively in the processing state.
-        static let aiShimmer: [Color] = [Color(hex: 0x4285F4), Color(hex: 0x9B72CB), Color(hex: 0xD96570)]
 
         private static func dyn(light: UInt32, dark: UInt32) -> Color {
             Color(nsColor: NSColor(name: nil) { appearance in
@@ -65,9 +62,7 @@ enum JotUI {
 
     enum StateLayer {
         static let hover: Double = 0.08
-        static let focus: Double = 0.10
         static let pressed: Double = 0.10
-        static let dragged: Double = 0.16
     }
 
     // MARK: - Shape
@@ -79,7 +74,6 @@ enum JotUI {
         static let large: CGFloat = 16
         static let xl: CGFloat = 28
         /// Stadium/pill — pass the view's height/2.
-        static func full(for height: CGFloat) -> CGFloat { height / 2 }
     }
 
     // MARK: - Spacing (4pt grid)
@@ -91,8 +85,6 @@ enum JotUI {
         static let m: CGFloat = 16
         static let l: CGFloat = 20
         static let xl: CGFloat = 24
-        static let xxl: CGFloat = 32
-        static let xxxl: CGFloat = 40
     }
 
     // MARK: - Type (Google Sans Flex / Google Sans Code, variable axes)

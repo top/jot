@@ -44,7 +44,7 @@ public final class SegmentedLiveTranscriber: LiveTranscribing, @unchecked Sendab
                                                          service: service, pipeline: pipeline, tone: tone)
                     if !text.isEmpty {
                         texts.append(text)
-                        partialSink.yield(Self.join(texts))
+                        partialSink.yield(texts.joined(separator: " "))
                     }
                 } catch {
                     // A missed preview costs nothing: the final text never came from here.
@@ -81,23 +81,6 @@ public final class SegmentedLiveTranscriber: LiveTranscribing, @unchecked Sendab
         } catch TranscriptionError.emptyTranscript {
             return "" // a breath or a cough, not a failure
         }
-    }
-
-    /// Joins segment texts. CJK runs get no space; a CJK segment that ended
-    /// without punctuation gets a "，" — the cut was at a pause, which in
-    /// speech is almost always a clause boundary.
-    static func join(_ texts: [String]) -> String {
-        texts.reduce("") { joined, next in
-            guard let last = joined.last, let first = next.first else { return joined + next }
-            if isCJK(last) && isCJK(first) { return joined + "，" + next }
-            if isCJK(first) && (last.isPunctuation || isCJK(last)) { return joined + next }
-            return joined + " " + next
-        }
-    }
-
-    static func isCJK(_ c: Character) -> Bool {
-        guard let scalar = c.unicodeScalars.first else { return false }
-        return scalar.properties.isIdeographic || (0x3040...0x30FF).contains(scalar.value)
     }
 
     private func withLock<T>(_ body: () -> T) -> T {

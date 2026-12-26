@@ -144,9 +144,7 @@ public actor OpenAIClient {
 
     public func checkConnection(config: OpenAIConfig) async -> ConnectionCheck {
         guard let endpoint = config.endpoint else { return .rejected("Enter a valid Base URL.") }
-        var request = URLRequest(url: endpoint.appendingPathComponent("models"))
-        request.timeoutInterval = 10
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        let request = request(endpoint, "models", timeout: 10)
         do {
             let (data, response) = try await Self.withDeadline(seconds: 10) { [session, request] in
                 try await session.data(for: request)
@@ -163,9 +161,7 @@ public actor OpenAIClient {
 
     public func fetchModels(config: OpenAIConfig) async throws -> [String] {
         guard let endpoint = config.endpoint else { throw TranscriptionError.badRequest("Enter a valid Base URL.") }
-        var request = URLRequest(url: endpoint.appendingPathComponent("models"))
-        request.timeoutInterval = 10
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        let request = request(endpoint, "models", timeout: 10)
         let (data, response) = try await Self.withDeadline(seconds: 10) { [session, request] in
             try await session.data(for: request)
         }
@@ -182,20 +178,26 @@ public actor OpenAIClient {
         return ids.sorted()
     }
 
+    /// The key is optional: local servers take none, and a remote one that wants
+    /// it answers 401, which is already reported as a key problem.
+    private func request(_ endpoint: URL, _ path: String, timeout: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: endpoint.appendingPathComponent(path), timeoutInterval: timeout)
+        if !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
     private func post(path: String, body: Data, contentType: String, config: OpenAIConfig,
                       model: String, deadline: TimeInterval) async throws -> Data {
-        guard let endpoint = config.endpoint, !apiKey.isEmpty else { throw TranscriptionError.auth }
-        var request = URLRequest(url: endpoint.appendingPathComponent(path))
+        guard let endpoint = config.endpoint else { throw TranscriptionError.badRequest("Enter a valid Base URL.") }
+        var request = request(endpoint, path, timeout: deadline)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = deadline
         request.httpBody = body
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await Self.withDeadline(seconds: deadline) { [session, request] in
-                try await session.data(for: request)
+                try await session.data(for: request, delegate: SlowRequestLogger.shared)
             }
         } catch is DeadlineExceeded {
             throw TranscriptionError.timeout
@@ -306,5 +308,16 @@ public actor OpenAIClient {
         if ownsSession {
             session.invalidateAndCancel()
         }
+    }
+}
+/// Says where a slow request spent its time. Some dictations hang until the
+/// deadline and then succeed on retry in a second or two; this tells a dead
+/// reused connection apart from a server that received the audio and sat on it.
+private final class SlowRequestLogger: NSObject, URLSessionTaskDelegate {
+    static let shared = SlowRequestLogger()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard metrics.taskInterval.duration > 5, let last = metrics.transactionMetrics.last else { return }
+        Log.transcription.notice("slow request: \(metrics.taskInterval.duration, format: .fixed(precision: 1), privacy: .public)s, reused connection=\(last.isReusedConnection, privacy: .public), upload finished=\(last.requestEndDate != nil, privacy: .public), response started=\(last.responseStartDate != nil, privacy: .public)")
     }
 }

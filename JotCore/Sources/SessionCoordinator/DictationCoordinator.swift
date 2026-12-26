@@ -87,6 +87,9 @@ public final class DictationCoordinator: ObservableObject {
     /// The in-flight transcription task — cancelled when the user cancels the
     /// session (audit L8: Esc previously left the network work running).
     private var inFlightTask: Task<Void, Never>?
+    /// The engine teardown a finalize started. Esc can land before it finishes,
+    /// and only its result knows how long the recording really was.
+    private var stopTask: Task<AudioCaptureResult, Never>?
 
     /// Folder of the live session, if any — Delete All must not sweep it (audit L7).
     public var activeSessionFolder: URL? { session?.folder }
@@ -107,7 +110,6 @@ public final class DictationCoordinator: ObservableObject {
             partialTranscript = ""
             correctedTranscript = ""
             correctionSegments = []
-            lastInterim = ""
             guard let live = liveSession else { return }
             liveSession = nil
             Task { await live.abort() }
@@ -129,9 +131,6 @@ public final class DictationCoordinator: ObservableObject {
     /// The edit smart transcription made, as kept/cut runs over what was said.
     /// Empty when nothing was removed or the two texts could not be aligned.
     @Published public private(set) var correctionSegments: [TranscriptDiff.Segment] = []
-    /// The last interim hypothesis — close to literally what was said, and the
-    /// left-hand side of the diff.
-    private var lastInterim: String = ""
     private var capture: AudioCapturing?
     /// Most recent metered level — decides whether the user was mid-word when
     /// they released the key.
@@ -308,6 +307,7 @@ public final class DictationCoordinator: ObservableObject {
         state = .idle
         coachingHint = nil
         pendingLockIn = false // never inherit a stale latch from a dead session
+        stopTask = nil
         apply(.hotkeyBegin)
 
         let id = UUID()
@@ -365,8 +365,7 @@ public final class DictationCoordinator: ObservableObject {
             Log.audio.error("session setup failed: \(error)")
             apply(.engineFailed(.audio))
             capture = nil
-            discardSessionArtifacts()
-            self.session = nil
+            discardSession()
             return false
         }
     }
@@ -396,7 +395,6 @@ public final class DictationCoordinator: ObservableObject {
                         // must not paint over the next one — same stale-session
                         // guard the transcript completion paths use.
                         guard self.session?.id == sessionID else { return }
-                        self.lastInterim = text
                         self.partialTranscript = text
                     }
                 }
@@ -422,8 +420,7 @@ public final class DictationCoordinator: ObservableObject {
                 Task.detached(priority: .utility) { _ = await failed.stop() }
             }
             self.capture = nil
-            discardSessionArtifacts()
-            self.session = nil
+            discardSession()
         }
     }
 
@@ -494,7 +491,7 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     private func finalizeSession(allowTrailingCapture: Bool = true) {
-        guard session != nil else { return }
+        guard let sessionID = session?.id else { return }
         // The machine decides first; side effects only on an ACCEPTED finalize
         // (same pattern as cancelSession, audit #10). A second stop while a
         // session is in flight must not stop capture or clobber meta.
@@ -508,12 +505,15 @@ public final class DictationCoordinator: ObservableObject {
         capture = nil
         let wasSpeaking = allowTrailingCapture && latestLevel >= currentTrailingThreshold()
         micLevel = 0
-        Task { @MainActor [weak self] in
+        let stopping = Task { @MainActor [weak self] in
             if wasSpeaking, let engine {
                 await self?.captureTrailingSpeech(from: engine)
             }
-            let result = await engine?.stop() ?? AudioCaptureResult(framesWritten: 0, durationSeconds: 0)
-            self?.completeFinalize(result: result)
+            return await engine?.stop() ?? AudioCaptureResult(framesWritten: 0, durationSeconds: 0)
+        }
+        stopTask = stopping
+        Task { @MainActor [weak self] in
+            self?.completeFinalize(sessionID: sessionID, result: await stopping.value)
         }
     }
 
@@ -533,7 +533,7 @@ public final class DictationCoordinator: ObservableObject {
             // about hearing whether they are still talking, not drawing bars.
             Task { @MainActor [weak self] in self?.ingestLevel(level, updatingMeter: false) }
         }
-        while elapsed(since: start) < Self.trailingCaptureCap {
+        while !Task.isCancelled, elapsed(since: start) < Self.trailingCaptureCap {
             try? await Task.sleep(nanoseconds: 60_000_000)
             if latestLevel < currentTrailingThreshold() {
                 let since = quietSince ?? DispatchTime.now()
@@ -547,25 +547,23 @@ public final class DictationCoordinator: ObservableObject {
         Log.audio.info("carried capture \(carried * 1000, format: .fixed(precision: 0))ms past key-up — you were still talking")
     }
 
-    private func completeFinalize(result: AudioCaptureResult) {
-        guard var session else { return }
+    private func completeFinalize(sessionID: UUID, result: AudioCaptureResult) {
+        // Cancelled meanwhile — cancelSession owns that recording now, and
+        // `session` may already be the user's next dictation.
+        guard var session, session.id == sessionID else { return }
 
         let heldFor = now().timeIntervalSince(session.startedAt)
         guard result.framesWritten > 0 else {
             if heldFor < Self.blipHoldThreshold {
                 // Accidental blip: released before the first buffer landed. Not an
                 // error — and not worth storing (pill feedback only).
-                lastSilenceReason = .noSpeech
-                apply(.silenceOnly)
-                discardSessionArtifacts()
-                self.session = nil
+                endAsSilence()
                 return
             }
             // Zero frames = nothing a Retry could ever transcribe. Show the
             // error in the pill, store no dead-end row (blip/discard doctrine).
             apply(.noAudioCaptured)
-            discardSessionArtifacts()
-            self.session = nil
+            discardSession()
             return
         }
         session.peakLevel = result.peakLevel
@@ -591,10 +589,7 @@ public final class DictationCoordinator: ObservableObject {
         // Micro-clips can't contain a word — classify locally, never upload
         // (the API errors on them, which used to surface as Failed).
         guard result.durationSeconds >= Self.minimumSendableDuration else {
-            lastSilenceReason = .noSpeech
-            apply(.silenceOnly)
-            discardSessionArtifacts()
-            self.session = nil
+            endAsSilence()
             return
         }
         // Digital silence (muted mic, zero input volume) can't transcribe either:
@@ -611,15 +606,11 @@ public final class DictationCoordinator: ObservableObject {
         if !result.peakIsTrustworthy {
             Log.audio.info("peak unmeasured — uploading rather than guessing silence")
         } else if result.peakLevel < Self.silencePeakThreshold, !roseAboveRoom {
-            lastSilenceReason = .noSpeech
-            apply(.silenceOnly)
-            discardSessionArtifacts()
-            self.session = nil
+            endAsSilence()
             return
         }
         apply(.audioFinalized)
 
-        let sessionID = session.id
         let finalizeStartedAt = Date()
         inFlightTask = Task { [weak self] in
             guard let self else { return }
@@ -633,10 +624,10 @@ public final class DictationCoordinator: ObservableObject {
                     context: session.context
                 )
                 guard !Task.isCancelled else { return }
-                if !self.lastInterim.isEmpty {
+                if !self.partialTranscript.isEmpty {
                     // The bubble showed the preview; now show how the final text
                     // differs from it before it lands.
-                    let diff = TranscriptDiff.segments(verbatim: self.lastInterim, cleaned: outcome.cleanedTranscript)
+                    let diff = TranscriptDiff.segments(verbatim: self.partialTranscript, cleaned: outcome.cleanedTranscript)
                     self.correctionSegments = diff.contains(where: \.isCut) ? diff : []
                     self.correctedTranscript = outcome.cleanedTranscript
                 }
@@ -689,10 +680,7 @@ public final class DictationCoordinator: ObservableObject {
             // Energy decides; the duration escape hatch only covers true blips —
             // a LOUD 1s "Hi!" with a dropped transcript is a real failure (F9a).
             if peak < Self.silencePeakThreshold || duration < 0.6 {
-                lastSilenceReason = .noSpeech
-                apply(.silenceOnly)
-                discardSessionArtifacts()
-                session = nil
+                endAsSilence()
                 return
             }
             // Loud room, nothing rising above it. The model is right that there is
@@ -753,55 +741,65 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     private func cancelSession(hint: String?) {
+        let cancelled = session
         // The machine decides first; side effects only on an ACCEPTED cancel
         // (audit finding #10 — a rejected cancel must not corrupt meta/session).
-        guard apply(.cancel) else {
+        guard apply(.cancel), let cancelled else {
             coachingHint = hint
             return
         }
         inFlightTask?.cancel() // stop the network work too (audit L8)
         inFlightTask = nil
+        stopTask?.cancel() // cuts trailing capture short; the result still arrives
         micLevel = 0
         stopCapTimers()
         coachingHint = hint // feedback is immediate; the bookkeeping can wait
 
-        // Teardown is async (it drains the HAL tail), so the keep-or-discard
-        // decision — which needs the real recorded duration — completes after it.
-        // The pill is already showing cancelled, so nothing visible waits.
-        if let engine = capture {
-            capture = nil
-            Task { @MainActor [weak self] in
-                let result = await engine.stop()
-                self?.completeCancel(result: result)
-            }
-            return
+        let engine = capture
+        let stopping = stopTask
+        capture = nil
+        stopTask = nil
+        session = nil
+
+        // Teardown is async and the keep-or-discard decision needs the real
+        // recorded duration. The next dictation may start before it arrives, so
+        // from here on this works on `cancelled`, never on `session`.
+        Task { @MainActor [weak self] in
+            let result: AudioCaptureResult?
+            if let engine { result = await engine.stop() } else { result = await stopping?.value }
+            self?.concludeCancelled(cancelled, duration: result?.durationSeconds ?? 0)
         }
-        completeCancel(result: nil)
     }
 
-    private func completeCancel(result: AudioCaptureResult?) {
-        // Post-finalize cancels have no live capture — fall back to the duration
-        // finalizeSession already persisted, or Esc-during-transcription reads 0
-        // and destroys a recording of ANY length (production pass 2, P0).
-        let duration = result?.durationSeconds ?? session?.meta.audioDurationSeconds ?? 0
-        let hasTranscript = session?.meta.rawTranscript != nil
-        if hasTranscript || duration >= Self.cancelKeepThreshold {
-            // Long cancels stay recoverable — History shows them with Retry.
-            updateMeta {
-                $0.status = .cancelled
-                $0.audioDurationSeconds = $0.audioDurationSeconds ?? duration
-            }
-        } else {
+    private func concludeCancelled(_ cancelled: Session, duration: Double) {
+        guard duration >= Self.cancelKeepThreshold else {
             // Blips and short deliberate cancels leave no trace: the pill already
             // gave feedback in the moment; hidden audio is pure liability.
-            discardSessionArtifacts()
+            discardArtifacts(of: cancelled)
+            return
         }
+        // Long cancels stay recoverable — History shows them with Retry.
+        var meta = cancelled.meta
+        meta.status = .cancelled
+        meta.audioDurationSeconds = duration
+        meta.write(to: cancelled.folder)
+        onSessionUpdate?(meta, cancelled.folder)
+    }
+
+    /// Nobody spoke: soft pill feedback, nothing stored.
+    private func endAsSilence() {
+        lastSilenceReason = .noSpeech
+        apply(.silenceOnly)
+        discardSession()
+    }
+
+    private func discardSession() {
+        if let session { discardArtifacts(of: session) }
         session = nil
     }
 
     /// Removes the session folder and asks the app to drop its History row.
-    private func discardSessionArtifacts() {
-        guard let session else { return }
+    private func discardArtifacts(of session: Session) {
         try? FileManager.default.removeItem(at: session.folder)
         onSessionDiscard?(session.id)
     }

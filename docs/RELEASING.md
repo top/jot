@@ -1,48 +1,35 @@
 # Releasing Jot
 
-GitHub Actions builds a universal (Apple Silicon and Intel) ZIP without an
-Apple Developer account, signing certificate, notarization credentials, or
-repository secrets. The app uses bundle ID `org.ie9.app` and ad-hoc signing.
-Ad-hoc signing provides no verified developer identity; the app is not
-notarized by Apple.
+Releases are universal (Apple Silicon and Intel) ZIPs, built and signed on a
+Mac. They are not notarized by Apple.
 
 ## Publish a release
 
-1. Enable GitHub Actions in the fork. Repository or organization policies must
-   allow the workflow's `contents: write` permission.
-2. Update `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml`,
-   commit the changes, and push them.
-3. Push a matching version tag, for example:
+1. Update `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml`.
+2. Run the tests, then build with the project's signing identity:
 
    ```bash
-   git tag v0.4.0
-   git push origin v0.4.0
+   ./scripts/test.sh
+   JOT_SIGN_IDENTITY="Apple Development: …" ./scripts/release.sh
    ```
 
-The Release workflow runs for `v*` tags and attaches
-`Jot-<version>-UNNOTARIZED.zip` to the GitHub Release. It also uploads a
-`Jot-ZIP` Actions artifact. Keep the tag version equal to `MARKETING_VERSION`.
+   `security find-identity -v -p codesigning` lists the identities. Use the same
+   one every time: macOS ties the Accessibility grant to it. Without the
+   variable the build is ad-hoc signed, and every such update looks like a new
+   app that needs Accessibility again. The certificate's name is readable in the
+   published app.
+3. Install the build and smoke-test it, then commit, tag and upload:
 
-For a test package without publishing, choose **Actions > Release > Run
-workflow** on a branch. Download `Jot-ZIP` from the completed run. Manual runs
-on tags also publish to that tag's release.
+   ```bash
+   git push origin main
+   git tag v0.4.0 && git push origin v0.4.0
+   gh release create v0.4.0 build/release/Jot-0.4.0-UNNOTARIZED.zip --generate-notes
+   ```
 
-Normal branch pushes use the existing CI workflow for tests and a Debug build;
-only pushes to `main` and pull requests trigger CI. These do not publish
-releases. Creating a tag locally does nothing until you push it to GitHub.
-
-## Local packaging
-
-The workflow and local packaging use the same script:
-
-```bash
-./scripts/release.sh
-```
-
-It builds the universal Release app, applies ad-hoc signing and packages
-`build/release/Jot-<version>-UNNOTARIZED.zip`. No signing or notarization
-credentials are needed. For local app testing without a ZIP, use
-`./scripts/build.sh` instead.
+The Release workflow only runs by hand and signs ad-hoc. Use it on a branch for
+a test artifact; running it on a tag replaces that release's ZIP. CI runs the
+tests and a Debug build on pushes to `main` and on pull requests. For local
+testing without a ZIP, use `./scripts/build.sh`.
 
 ## Install an unnotarized build
 
@@ -52,8 +39,8 @@ launch. For a build from a source you trust, try opening it once, then use
 Managed Macs may prohibit this override. Do not disable Gatekeeper globally.
 
 Grant microphone and Accessibility access when prompted. The fork's new bundle
-ID requires its own permissions; ad-hoc-signed updates may require granting
-Accessibility access again. Avoid running the original Jot and this fork
+ID requires its own permissions, and moving from an ad-hoc-signed version to a
+certificate-signed one requires granting Accessibility once more. Avoid running the original Jot and this fork
 together: both retain the Jot name and `jot://` URL scheme.
 
 ## Verify before distribution

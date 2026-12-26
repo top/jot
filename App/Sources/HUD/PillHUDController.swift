@@ -57,10 +57,6 @@ final class PillHUDController {
         reposition()
     }
 
-    func hide() {
-        panel.orderOut(nil)
-    }
-
     /// Bottom-center of the screen hosting the FOCUSED window — where the text
     /// will actually land. Mouse position is only a fallback: keyboard-first
     /// users routinely dictate on one display with the pointer parked on

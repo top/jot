@@ -15,7 +15,7 @@
 import Foundation
 
 /// Per-dictation metadata, persisted as meta.json in the session folder.
-/// Written at every status transition so crash recovery (M6 RecoveryScanner) can
+/// Written at every status transition so crash recovery (RetryQueue.requeueInterrupted) can
 /// tell exactly how far a session got. Terminal-status writes are the source of
 /// truth for "was anything lost?"
 public struct SessionMeta: Codable, Equatable, Sendable {

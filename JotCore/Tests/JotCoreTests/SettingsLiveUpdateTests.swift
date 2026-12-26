@@ -22,7 +22,7 @@ final class SettingsLiveUpdateTests: XCTestCase {
     private let settings = SettingsStore()
 
     override func tearDown() {
-        for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", "gateTrips",
+        for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", 
                     "experimentalNoiseHandling", "smartCleanupPass", "openAIConfig", "automaticInsertion",
                     "automaticallyChecksForUpdates", "lastUpdateCheckAt"] {
             UserDefaults.standard.removeObject(forKey: key)
@@ -57,20 +57,6 @@ final class SettingsLiveUpdateTests: XCTestCase {
         expectChange(forKey: "audioRetentionDays") { settings.setAudioRetentionDays(7) }
         expectChange(forKey: "experimentalNoiseHandling") { settings.setExperimentalNoiseHandling(true) }
         expectChange(forKey: "automaticallyChecksForUpdates") { settings.setAutomaticallyChecksForUpdates(false) }
-    }
-
-    func testManualReEnableClearsGateTrips() {
-        // Three trips inside the window = degraded.
-        _ = settings.recordGateTrip()
-        _ = settings.recordGateTrip()
-        XCTAssertEqual(settings.recordGateTrip(), 3)
-        // The user deliberately re-enables the tone pass: the slate must be clean,
-        // or a single further trip instantly re-degrades and their choice loses.
-        // (This clear moved from setSmartFormatting when auto-degrade re-pointed
-        // at the opt-in pass — if it had not moved, this test would still pass on
-        // the old key while the real behaviour silently regressed.)
-        settings.setSmartCleanupPass(true)
-        XCTAssertEqual(settings.recordGateTrip(), 1)
     }
 
     func testAPIConfigPersistsWithoutReusingLegacyOverrides() {

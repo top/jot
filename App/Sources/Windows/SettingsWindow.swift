@@ -547,9 +547,7 @@ struct ModelsPane: View {
                     ? "The LLM model below receives the audio directly (chat/completions + input_audio) and returns polished text in one request. It must accept audio input (e.g. Qwen-Omni, Voxtral on llama.cpp or vLLM). If an ASR model is also set, it is used as a fallback on network errors."
                     : "A speech model transcribes, then an optional LLM pass polishes. Works with any OpenAI-compatible provider.")
                 if liveTranscription {
-                    Text(oneStep
-                        ? "Live: speech is sent in pieces at your pauses while you talk, so text appears as you go and finishes sooner."
-                        : "Live: speech is sent in pieces at your pauses while you talk. With Text Polish on, the whole text is polished once at the end and the edit is shown.")
+                    Text("Live: a preview appears while you talk, sent in pieces at your pauses, so it uses extra requests. The final text always comes from the whole recording.")
                 }
             }
         }
@@ -764,18 +762,18 @@ struct ProviderDetailSheet: View {
         return host == "localhost" || host == "127.0.0.1"
     }
 
-    private var effectiveKey: String? {
+    private var effectiveKey: String {
         let entered = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !entered.isEmpty { return entered }
         if let provider {
             let stored = KeychainStore.loadAPIKey(forProviderId: provider.id)
-            if stored?.isEmpty == false { return stored }
+            if let stored, !stored.isEmpty { return stored }
         }
-        return isLocalURL ? "ollama" : nil
+        return "" // local servers need none
     }
 
     private var canTest: Bool {
-        OpenAIConfig(baseURL: baseURL).endpoint != nil && (effectiveKey?.isEmpty == false || isLocalURL)
+        OpenAIConfig(baseURL: baseURL).endpoint != nil && (!effectiveKey.isEmpty || isLocalURL)
     }
 
     private var canSave: Bool {
@@ -921,7 +919,8 @@ struct ProviderDetailSheet: View {
     }
 
     private func testConnection() {
-        guard let key = effectiveKey, !status.isInProgress else { return }
+        guard canTest, !status.isInProgress else { return }
+        let key = effectiveKey
         status = .inProgress("Testing connection…")
         let config = OpenAIConfig(baseURL: baseURL)
         Task { @MainActor in
@@ -940,7 +939,8 @@ struct ProviderDetailSheet: View {
     }
 
     private func fetchModels() {
-        guard let key = effectiveKey, !status.isInProgress else { return }
+        guard canTest, !status.isInProgress else { return }
+        let key = effectiveKey
         status = .inProgress("Fetching models…")
         let config = OpenAIConfig(baseURL: baseURL)
         Task { @MainActor in

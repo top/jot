@@ -19,16 +19,16 @@ final class SpeechSegmenterTests: XCTestCase {
         parts.flatMap { $0 }.flatMap { segmenter.append($0) }
     }
 
-    func testCutsAtPauseAndFlushesTail() {
+    func testCutsAtPauses() {
         var segmenter = SpeechSegmenter()
         let cut = feed(&segmenter, [Self.chunks(seconds: 4, amplitude: 8_000),
                                     Self.chunks(seconds: 1, amplitude: 0),
                                     Self.chunks(seconds: 2, amplitude: 8_000)])
         XCTAssertEqual(cut.count, 1)
         XCTAssertEqual(SpeechSegmenter.seconds(cut[0].count), 4.6, accuracy: 0.05, "cut once the pause reached 0.6s")
-        let tail = segmenter.flush()
-        XCTAssertEqual(SpeechSegmenter.seconds(tail?.count ?? 0), 2.4, accuracy: 0.05)
-        XCTAssertEqual(segmenter.totalBytes, Int64(7 * 32_000))
+        // The next pause sends the rest, starting exactly where the cut was.
+        let rest = feed(&segmenter, [Self.chunks(seconds: 1, amplitude: 0)])
+        XCTAssertEqual(SpeechSegmenter.seconds(rest.first?.count ?? 0), 3.0, accuracy: 0.05)
     }
 
     func testShortPauseBeforeMinimumDoesNotCut() {
@@ -37,14 +37,13 @@ final class SpeechSegmenterTests: XCTestCase {
                                     Self.chunks(seconds: 1, amplitude: 0),
                                     Self.chunks(seconds: 1, amplitude: 8_000)])
         XCTAssertTrue(cut.isEmpty, "a 2s-old segment is too short to cut")
-        XCTAssertEqual(SpeechSegmenter.seconds(segmenter.flush()?.count ?? 0), 3, accuracy: 0.05)
+        let rest = feed(&segmenter, [Self.chunks(seconds: 1, amplitude: 0)])
+        XCTAssertEqual(SpeechSegmenter.seconds(rest.first?.count ?? 0), 3.6, accuracy: 0.05)
     }
 
     func testSilenceIsNeverSent() {
         var segmenter = SpeechSegmenter()
         XCTAssertTrue(feed(&segmenter, [Self.chunks(seconds: 30, amplitude: 0)]).isEmpty)
-        XCTAssertNil(segmenter.flush())
-        XCTAssertEqual(segmenter.totalBytes, Int64(30 * 32_000))
     }
 
     func testContinuousSpeechIsForcedUnderCeilingWithoutLosingAudio() {
@@ -56,8 +55,8 @@ final class SpeechSegmenterTests: XCTestCase {
         XCTAssertEqual(cut.count, 1)
         XCTAssertLessThanOrEqual(SpeechSegmenter.seconds(cut[0].count), 25)
         XCTAssertGreaterThanOrEqual(SpeechSegmenter.seconds(cut[0].count), 20)
-        guard let tail = segmenter.flush() else { return XCTFail("tail lost") }
-        XCTAssertEqual(cut[0].count + tail.count, 32 * 32_000 + 3 * 3_200, "nothing dropped at a forced cut")
+        let rest = feed(&segmenter, [Self.chunks(seconds: 0.6, amplitude: 0)])
+        XCTAssertEqual(cut[0].count + (rest.first?.count ?? 0), 32 * 32_000 + 9 * 3_200, "nothing dropped at a forced cut")
     }
 
     func testSteadyRoomNoiseIsNotSpeech() {
@@ -68,13 +67,6 @@ final class SpeechSegmenterTests: XCTestCase {
                                     Self.chunks(seconds: 1, amplitude: 250),
                                     Self.chunks(seconds: 2, amplitude: 8_000)])
         XCTAssertEqual(cut.count, 1, "the hum between sentences counts as a pause")
-    }
-
-    func testJoinRules() {
-        XCTAssertEqual(SegmentedLiveTranscriber.join(["今天天气不错", "我们去公园"]), "今天天气不错，我们去公园")
-        XCTAssertEqual(SegmentedLiveTranscriber.join(["你好。", "再见"]), "你好。再见")
-        XCTAssertEqual(SegmentedLiveTranscriber.join(["Hello there.", "How are you?"]), "Hello there. How are you?")
-        XCTAssertEqual(SegmentedLiveTranscriber.join(["打开 Xcode", "then build"]), "打开 Xcode then build")
     }
 
     func testWAVHeader() {
@@ -98,10 +90,9 @@ extension SpeechSegmenterTests {
         var sent = 0
         let room = Self.chunks(seconds: 1, amplitude: 104)    // ≈ -53 dBFS (sine RMS = A/√2)
         let voice = Self.chunks(seconds: 4, amplitude: 261)   // ≈ -45 dBFS
-        for chunk in room + voice + room + voice {
+        for chunk in room + voice + room + voice + room {
             sent += segmenter.append(chunk).reduce(0) { $0 + $1.count }
         }
-        sent += segmenter.flush()?.count ?? 0
         XCTAssertGreaterThanOrEqual(sent, 8 * SpeechSegmenter.bytesPerSecond)
     }
 }

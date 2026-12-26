@@ -14,9 +14,9 @@
 
 name: Release
 
+# Manual only. Releases are built, signed and uploaded locally; a tag-triggered
+# run would replace that ZIP with an ad-hoc-signed one.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:

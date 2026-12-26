@@ -19,14 +19,9 @@ public extension Notification.Name {
     /// with `object` = the key ("showIdleIndicator", "apiKey", …). Runtime
     /// surfaces that render a setting (pill, status line, hotkey engine) observe
     /// this so toggles take effect the moment they're flipped — never "on the
-    /// next unrelated transition". (gateTrips bookkeeping is exempt: nothing
-    /// renders it.)
+    /// next unrelated transition".
     static let gtSettingDidChange = Notification.Name("com.ammaar.jot.setting-changed")
 
-    /// Posted when the gate auto-disables the opt-in tone pass (3 trips in 24h)
-    /// so the app can tell the user instead of silently dropping it. Native smart
-    /// transcription is unaffected — the user loses an extra, not their words.
-    static let gtSmartFormattingAutoDegraded = Notification.Name("com.ammaar.jot.auto-degraded")
 }
 
 /// UserDefaults-backed settings (M3 minimal; the Settings UI lands at M7).
@@ -39,13 +34,6 @@ public struct SettingsStore: Sendable {
     private static func set(_ value: Any?, forKey key: String) {
         defaults.set(value, forKey: key)
         NotificationCenter.default.post(name: .gtSettingDidChange, object: key)
-    }
-
-    /// Single source of truth for endpoint-override validity — the Settings UI
-    /// warning and the effective config MUST use the same predicate, or one of
-    /// them lies about which endpoint is in use.
-    public static func usableEndpointURL(_ raw: String?) -> URL? {
-        OpenAIConfig(baseURL: raw ?? "").endpoint
     }
 
     /// True once the user finished onboarding — a deliberate "I'll add it later"
@@ -205,10 +193,6 @@ public struct SettingsStore: Sendable {
         )
     }
 
-    public var openAIConfig: OpenAIConfig {
-        apiConfig
-    }
-
     /// Ready to dictate: the ASR slot is usable, or — in one-step mode — the
     /// LLM slot is (one-step needs no ASR model at all).
     public var apiConfigured: Bool {
@@ -220,8 +204,8 @@ public struct SettingsStore: Sendable {
 
     private func slotReady(providerId: String?, model: String) -> Bool {
         guard let provider = providers.first(where: { $0.id == providerId }) ?? providers.first,
-              provider.isConfigured, !model.isEmpty else { return false }
-        return !(KeychainStore.loadAPIKey(forProviderId: provider.id) ?? "").isEmpty
+              provider.isConfigured else { return false }
+        return !model.isEmpty
     }
 
     /// One-step mode: send the audio straight to the LLM slot's chat model
@@ -236,9 +220,8 @@ public struct SettingsStore: Sendable {
         Self.set(enabled, forKey: "oneStepAudioChat")
     }
 
-    /// Experimental: cut the recording at pauses and transcribe each piece while
-    /// the user is still talking (live text in the HUD, short wait at key-up).
-    /// Any failure falls back to uploading the whole recording.
+    /// Experimental: a text preview in the HUD while the user is still talking.
+    /// Display only — the result always comes from the whole recording.
     public var experimentalLiveTranscription: Bool {
         Self.defaults.bool(forKey: "experimentalLiveTranscription")
     }
@@ -331,13 +314,6 @@ public struct SettingsStore: Sendable {
     }
 
     public func setSmartCleanupPass(_ enabled: Bool) {
-        if enabled {
-            // A deliberate re-enable is a clean slate. This moved here with the
-            // gate counter: auto-degrade now switches THIS flag off, so leaving
-            // the clear on setSmartFormatting would resurrect the bug where one
-            // stale trip inside the old 24h window instantly re-degrades.
-            Self.defaults.removeObject(forKey: "gateTrips")
-        }
         Self.set(enabled, forKey: "smartCleanupPass")
     }
 
@@ -368,15 +344,6 @@ public struct SettingsStore: Sendable {
 
     public func setAudioRetentionDays(_ days: Int) {
         Self.set(days, forKey: "audioRetentionDays")
-    }
-
-    /// Auto-degrade bookkeeping (F11): ≥3 gate trips in 24h ⇒ verbatim by default.
-    public func recordGateTrip(now: Date = Date()) -> Int {
-        var trips = (Self.defaults.array(forKey: "gateTrips") as? [Date]) ?? []
-        trips = trips.filter { now.timeIntervalSince($0) < 86_400 }
-        trips.append(now)
-        Self.defaults.set(trips, forKey: "gateTrips")
-        return trips.count
     }
 
     // MARK: - Prompts

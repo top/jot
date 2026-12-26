@@ -27,7 +27,7 @@ public struct SpeechSegmenter: Sendable {
         public var floorMarginDB: Double = 6
         /// …and this absolute level (normal speech sits around −35…−15 dBFS).
         public var absoluteSpeechDB: Double = -60
-        /// The room = 10th percentile of the most recent chunk levels (~5s at
+        /// The room = 20th percentile of the most recent chunk levels (~5s at
         /// the tap's ~10Hz). Speech always has gaps, so the low tail is the room.
         public var floorWindowChunks: Int = 50
         /// …but never louder than this, so long unbroken speech can't become
@@ -46,8 +46,6 @@ public struct SpeechSegmenter: Sendable {
     private var chunks: [(end: Int, db: Double, speech: Bool)] = []
     private var recentDB: [Double] = []
     private var silentBytes = 0
-    /// Every byte ever appended — reconciled against the frames written to disk.
-    public private(set) var totalBytes: Int64 = 0
 
     public init(config: Config = Config()) {
         self.config = config
@@ -56,7 +54,6 @@ public struct SpeechSegmenter: Sendable {
     /// Feeds one chunk; returns any segments it completed (speech only, in order).
     public mutating func append(_ pcm: Data) -> [Data] {
         guard !pcm.isEmpty else { return [] }
-        totalBytes += Int64(pcm.count)
         let db = Self.dBFS(pcm)
         if recentDB.count == config.floorWindowChunks { recentDB.removeFirst() }
         recentDB.append(db)
@@ -81,12 +78,6 @@ public struct SpeechSegmenter: Sendable {
             return cut(atChunk: index).map { [$0] } ?? []
         }
         return []
-    }
-
-    /// Whatever is left when recording stops, if it holds speech.
-    public mutating func flush() -> Data? {
-        guard !chunks.isEmpty else { return nil }
-        return cut(atChunk: chunks.count - 1)
     }
 
     /// Splits after chunk `index`; returns the head if it is worth sending.

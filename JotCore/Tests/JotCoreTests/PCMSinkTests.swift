@@ -16,22 +16,11 @@ import AVFoundation
 import XCTest
 @testable import JotCore
 
-/// The byte arithmetic the live path's safety net is built on.
-///
-/// A live stream may only be promoted to the session's real transcript when the
-/// bytes the socket accepted equal `framesWritten * 2`. That identity is the only
-/// mechanical way to tell a complete stream from a truncated one — the text
-/// itself cannot say, because a transcript missing its opening three seconds
-/// reads perfectly. Get it wrong and a partial transcript is written to
-/// `rawTranscript`, at which point `RetryQueue` and `RecoveryScanner` both treat
-/// the row as already recovered and never re-transcribe, and under "Never keep
-/// audio" the recording is deleted behind it. Words gone, History showing success.
-///
-/// Hence a test rather than a comment.
+/// The live preview is fed raw samples: right length, right bytes, right order.
 final class PCMSinkTests: XCTestCase {
 
     /// 16kHz mono Int16 interleaved — the format the engine converts to and
-    /// exactly what the Live API's WebSocket expects.
+    /// what the segmenter expects.
     private func makeFormat() -> AVAudioFormat {
         AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
     }
@@ -46,47 +35,12 @@ final class PCMSinkTests: XCTestCase {
         return buffer
     }
 
-    /// The load-bearing identity: two bytes per frame, exactly.
+    /// Two bytes per frame, exactly.
     func testByteCountIsExactlyTwoPerFrame() throws {
         for frames in [AVAudioFrameCount(1), 160, 1024, 1664, 2048, 8000] {
             let bytes = try XCTUnwrap(AudioCaptureEngine.pcmBytes(from: makeBuffer(frames: frames)))
-            XCTAssertEqual(bytes.count, Int(frames) * 2,
-                           "\(frames) frames must be \(Int(frames) * 2) bytes — the promotion check compares against framesWritten * 2")
+            XCTAssertEqual(bytes.count, Int(frames) * 2)
         }
-    }
-
-    /// Summing chunk byte counts must equal total frames * 2. This is the actual
-    /// reconciliation the live session performs at the end of a dictation, and the
-    /// tap delivers variable-length buffers, so it must hold across ragged sizes.
-    func testAccumulatedBytesReconcileWithTotalFrames() throws {
-        // Deliberately ragged: converter output length varies, and the OS clamps
-        // the tap to whatever it likes regardless of the bufferSize we request.
-        let sizes: [AVAudioFrameCount] = [1664, 1664, 1600, 1664, 1728, 933]
-        var accumulated = 0
-        var totalFrames: Int64 = 0
-        for frames in sizes {
-            let bytes = try XCTUnwrap(AudioCaptureEngine.pcmBytes(from: makeBuffer(frames: frames)))
-            accumulated += bytes.count
-            totalFrames += Int64(frames)
-        }
-        XCTAssertEqual(Int64(accumulated), totalFrames * 2,
-                       "a stream that dropped nothing must reconcile exactly")
-    }
-
-    /// A dropped chunk must make the identity FAIL. If this ever passes, the
-    /// truncation check is decorative and the fallback never fires.
-    func testDroppedChunkBreaksReconciliation() throws {
-        let sizes: [AVAudioFrameCount] = [1664, 1664, 1600, 1664]
-        var accumulated = 0
-        var totalFrames: Int64 = 0
-        for (index, frames) in sizes.enumerated() {
-            let bytes = try XCTUnwrap(AudioCaptureEngine.pcmBytes(from: makeBuffer(frames: frames)))
-            totalFrames += Int64(frames)
-            if index == 1 { continue }  // the socket stalled; the ring dropped this one
-            accumulated += bytes.count
-        }
-        XCTAssertNotEqual(Int64(accumulated), totalFrames * 2,
-                          "a dropped chunk MUST be detectable — this is the whole truncation guard")
     }
 
     /// Content must survive the round trip: a silent chunk and a loud chunk are
@@ -107,27 +61,13 @@ final class PCMSinkTests: XCTestCase {
         XCTAssertEqual([UInt8](bytes), [0xE0, 0x2E, 0xE0, 0x2E])
     }
 
-    /// An empty buffer is zero bytes, not nil. It still reconciles (0 == 0 * 2),
-    /// so it must not be confused with the unreadable-format case.
-    func testEmptyBufferIsZeroBytesNotNil() throws {
-        let bytes = try XCTUnwrap(AudioCaptureEngine.pcmBytes(from: makeBuffer(frames: 0)))
-        XCTAssertEqual(bytes.count, 0)
-    }
-
     /// A format the sink cannot read returns nil rather than empty Data —
-    /// empty would silently satisfy the reconciliation check.
+    /// empty would read as silence.
     func testNonInt16BufferReturnsNil() throws {
         let float = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         let buffer = AVAudioPCMBuffer(pcmFormat: float, frameCapacity: 128)!
         buffer.frameLength = 128
         XCTAssertNil(AudioCaptureEngine.pcmBytes(from: buffer),
                      "a non-Int16 buffer must be nil, never empty Data")
-    }
-
-    /// One second of speech is 32,000 bytes, matching the rate FileLayout already
-    /// uses to estimate duration. Cheap cross-check that the format has not drifted.
-    func testOneSecondIs32KB() throws {
-        let bytes = try XCTUnwrap(AudioCaptureEngine.pcmBytes(from: makeBuffer(frames: 16_000)))
-        XCTAssertEqual(bytes.count, 32_000)
     }
 }

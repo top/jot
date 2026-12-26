@@ -241,9 +241,7 @@ final class MultiProviderTests: XCTestCase {
 
     func testApiConfiguredFollowsPipelineMode() {
         let settings = configureOneStep(asrModel: "")
-        KeychainStore.saveAPIKey("k", forProviderId: "asr-p")
-        KeychainStore.saveAPIKey("k", forProviderId: "llm-p")
-        XCTAssertTrue(settings.apiConfigured, "one-step needs only the LLM slot")
+        XCTAssertTrue(settings.apiConfigured, "one-step needs only the LLM slot, and a key is optional")
         settings.setOneStepAudioChat(false)
         XCTAssertFalse(settings.apiConfigured, "two-step needs an ASR model")
     }

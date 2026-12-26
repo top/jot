@@ -133,7 +133,7 @@ Protocol references: [vLLM](https://docs.vllm.ai/en/latest/features/reasoning_ou
 Connection checking and model fetching query `/models` and do not prove that either model works.
 Unsupported or unreachable checks allow saving an unverified configuration.
 Service costs and data handling depend on your provider. Recordings retain the
-existing 10-minute limit. See [release instructions](docs/RELEASING.md) for
+existing 3-minute limit. See [release instructions](docs/RELEASING.md) for
 opening an unnotarized build.
 
 ## How it works
@@ -212,10 +212,9 @@ Transcript text is logged as `private` and never appears in those logs.
 
 ### Releasing
 
-Push a `v*` tag to build and publish an unnotarized universal ZIP through GitHub
-Actions, or run the Release workflow manually to download a test artifact.
-No Apple Developer account or signing secrets are needed. Gatekeeper may block
-the first launch. See [docs/RELEASING.md](docs/RELEASING.md) for installation
+Releases are built, signed and uploaded from a Mac with `scripts/release.sh`.
+The Release workflow can be run by hand for an ad-hoc-signed test artifact.
+Gatekeeper may block the first launch. See [docs/RELEASING.md](docs/RELEASING.md) for installation
 and release instructions.
 
 ## License

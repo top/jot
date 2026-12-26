@@ -100,7 +100,7 @@ struct HistoryPane: View {
                 TextField("Search your dictations", text: $query)
                     .textFieldStyle(.plain)
                     .font(JotUI.TypeScale.body(grad: grad))
-                    .onChange(of: query) { _, _ in reload() }
+                    .onChange(of: query) { _, _ in loadRecords() }
             }
             .padding(.horizontal, JotUI.Spacing.s)
             .padding(.vertical, 7)
@@ -310,7 +310,7 @@ struct HistoryPane: View {
 
     private func attentionTitle(_ record: DictationRecord) -> String {
         switch SessionMeta.Status(rawValue: record.status) {
-        case .queuedForRetry: return "Waiting for network"
+        case .queuedForRetry: return "Waiting to retry"
         case .cancelled:
             // Only claim "audio kept" when it actually is (retention truth).
             return audioExists(record)
@@ -446,8 +446,15 @@ struct HistoryPane: View {
     }
 
     private func reload() {
+        loadRecords()
+        // Counting words segments every transcript (~160ms at 760 rows).
+        Task {
+            stats = await Task.detached(priority: .userInitiated) { [store] in store.stats() }.value
+        }
+    }
+
+    private func loadRecords() {
         records = store.records(matching: query.isEmpty ? nil : query)
-        stats = store.stats()
     }
 
 }

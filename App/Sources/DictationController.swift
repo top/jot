@@ -31,7 +31,6 @@ final class DictationController {
     private let transcriptionService: OpenAITranscriptionService
     private let historyStore: HistoryStore?
     let updateManager = AppUpdateManager()
-    private var recoveryScanner: RecoveryScanner?
     private var retryQueue: RetryQueue?
     private var mainWindow: MainWindowController?
     private var onboardingWindow: OnboardingWindowController?
@@ -125,18 +124,6 @@ final class DictationController {
                 self?.applySettingChange(key: note.object as? String)
             }
         }
-        // Auto-degrade must never be silent: the user's next dictations arrive
-        // verbatim, and they deserve to know why and where to turn it back on.
-        NotificationCenter.default.addObserver(forName: .gtSmartFormattingAutoDegraded, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                // Deferred: this fires MID-SESSION (inside the cleanup call) and a
-                // direct notice would be stomped by the session's own transitions.
-                // Don't assert what we haven't read: with Smart transcription off,
-                // or on the legacy endpoint, "still on" would be a lie.
-                self?.showBackgroundNotice("Text cleanup was turned off after repeated invalid results. Re-enable it in Settings → Dictation.", for: 5.0, sound: nil)
-            }
-        }
-
         // A prewarmed graph is bound to the device it was built for — rebuild it
         // the moment the input moves, so the first dictation on new AirPods is
         // as fast as the last one on the old mic.
@@ -335,12 +322,6 @@ final class DictationController {
             }
         }
 
-        let scanner = RecoveryScanner(store: historyStore, transcription: transcriptionService)
-        scanner.onRecovered = { [weak self] message in
-            self?.showBackgroundNotice(message, for: 4.0, sound: .success)
-        }
-        recoveryScanner = scanner
-
         let queue = RetryQueue(store: historyStore, transcription: transcriptionService)
         queue.onNetworkRestored = { [weak self] in
             self?.transcriptionService.resetConnections()
@@ -362,11 +343,13 @@ final class DictationController {
         }
         retryQueue = queue
 
-        // Both walk EVERY recording folder and read every meta.json. On the main
-        // actor that grows without bound as history grows — and the hotkey is
-        // already armed, so a key press would queue behind it.
+        // Reindex walks EVERY recording folder and reads every meta.json: off the
+        // main actor, because the hotkey is already armed and a key press would
+        // queue behind it.
+        let launchedAt = Date()
         Task {
-            await scanner.scanAndRecover()
+            await Task.detached(priority: .utility) { historyStore.reindex() }.value
+            queue.requeueInterrupted(before: launchedAt)
             queue.start()
             Task.detached(priority: .utility) {
                 RetentionPolicy().purgeExpiredAudio()
@@ -463,7 +446,7 @@ final class DictationController {
 
     /// Cmd-Q mid-recording must not strand the words until next launch —
     /// finalize synchronously enough that the CAF is complete and meta says
-    /// .recorded; next launch's RecoveryScanner picks the transcript up.
+    /// .recorded; next launch's RetryQueue picks the transcript up.
     func prepareForTermination() {
         if case .recording = coordinator.state {
             Log.session.info("terminating — finalizing active dictation")
@@ -621,6 +604,10 @@ final class DictationController {
             onStatusItemState?(.processing)
 
         case .done(let outcome):
+            if outcome != .silent, outcome != .queuedForRetry {
+                // The service just answered: the best moment to retry what it missed.
+                Task { [weak self] in await self?.retryQueue?.drain(serviceIsUp: true) }
+            }
             clearSlowTimer()
             onStatusItemState?(.idle)
             // The text has ALREADY landed at the cursor by now — insertion is not
@@ -665,7 +652,7 @@ final class DictationController {
         switch outcome {
         case .inserted:
             earcons.play(.success)
-            let words = coordinator.lastResult.map { $0.split(separator: " ").count }
+            let words = coordinator.lastResult?.wordCount
             setPill(.success(words: words))
             dismissAfter(0.7)
         case .copiedToClipboard:
@@ -716,7 +703,7 @@ final class DictationController {
         }
     }
 
-    /// Notices about BACKGROUND events (retry drain, recovery, auto-degrade)
+    /// Notices about BACKGROUND events (retry drain, recovery)
     /// must never hijack a live session's pill — they wait for it to end.
     /// Session-critical notices (cap warning, device change) still interrupt.
     private var pendingNotice: (message: String, seconds: TimeInterval, sound: EarconPlayer.Earcon?)?
@@ -832,7 +819,7 @@ final class DictationController {
                 return "API rejected: \(snippet) — saved to History"
             }
             return "API rejected the request — saved to History"
-        case .rateLimited: return "Rate limited — History will retry it shortly"
+        case .rateLimited: return "Rate limited — will retry after your next dictation"
         case .noMicrophone: return "No microphone found — connect one to dictate"
         case .quotaExhausted: return "API quota exhausted — check your provider. Saved to History"
         case .timeout: return "Timed out — saved to History"

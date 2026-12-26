@@ -327,6 +327,7 @@ final class DictationCoordinatorTests: XCTestCase {
         await pump()
         XCTAssertEqual(c.state, .transcribing)
         c.handle(.cancel)
+        await pump()
 
         XCTAssertEqual(c.state, .cancelled)
         XCTAssertNil(discarded, "a 60s recording must survive an in-flight Esc")
@@ -345,6 +346,7 @@ final class DictationCoordinatorTests: XCTestCase {
         c.handle(.begin)
         c.handle(.finalize)
         c.handle(.cancel)
+        await pump()
 
         XCTAssertEqual(c.state, .cancelled)
         XCTAssertNotNil(discarded, "a 3s deliberate cancel still discards")
@@ -718,5 +720,68 @@ extension DictationCoordinatorTests {
         c.handle(.finalize)
         await settle()
         XCTAssertNotEqual(c.state, .done(.silent))
+    }
+
+    // MARK: Cancel vs. a teardown still in progress
+
+    /// Each session's engine takes real time to stop, as the HAL does.
+    private func makeSlowStopCoordinator(durations: [Double]) -> DictationCoordinator {
+        final class SlowCapture: AudioCapturing {
+            var onLevel: ((Float) -> Void)?
+            var onDeviceChange: ((String) -> Void)?
+            var onWriteFailure: (() -> Void)?
+            var onEngineDied: ((String) -> Void)?
+            let seconds: Double
+            init(_ seconds: Double) { self.seconds = seconds }
+            func start(writingTo url: URL, pcmSink: (@Sendable (Data) -> Void)?) throws {}
+            func stop() async -> AudioCaptureResult {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                return AudioCaptureResult(framesWritten: Int64(seconds * 16_000), durationSeconds: seconds)
+            }
+        }
+        var captures = durations.map(SlowCapture.init)
+        let coordinator = DictationCoordinator(
+            audioFactory: { captures.removeFirst() }, transcription: FakeTranscription(), insertion: FakeInserter(),
+            noiseHandlingEnabled: { false }, secureInputActive: { false }
+        )
+        lastCoordinator = coordinator
+        return coordinator
+    }
+
+    private func waitForTeardown() async { try? await Task.sleep(nanoseconds: 150_000_000) }
+
+    func testEscWhileFinalizingKeepsALongRecording() async throws {
+        let c = makeSlowStopCoordinator(durations: [120])
+        c.handle(.begin)
+        await pump()
+        let folder = try XCTUnwrap(c.activeSessionFolder)
+        c.handle(.finalize)
+        await pump()
+        XCTAssertEqual(c.state, .finalizing)
+        c.handle(.cancel)
+        await waitForTeardown()
+        let meta = try XCTUnwrap(SessionMeta.read(from: folder), "a 120s recording must survive Esc")
+        XCTAssertEqual(meta.status, .cancelled)
+        XCTAssertEqual(meta.audioDurationSeconds, 120)
+    }
+
+    /// The old session's teardown lands while the next one is recording.
+    func testCancelledTeardownNeverTouchesTheNextSession() async throws {
+        for finalizeFirst in [false, true] {
+            let c = makeSlowStopCoordinator(durations: [2, 30])
+            c.handle(.begin)
+            await pump()
+            if finalizeFirst { c.handle(.finalize); await pump() }
+            c.handle(.cancel)
+            c.handle(.begin)
+            await pump()
+            let second = try XCTUnwrap(c.activeSessionFolder)
+            await waitForTeardown()
+            XCTAssertEqual(c.activeSessionFolder, second)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+            c.handle(.finalize)
+            await settle()
+            XCTAssertEqual(c.state, .done(.inserted))
+        }
     }
 }

@@ -35,8 +35,8 @@ public struct NoiseFloorEstimator: Sendable {
     /// anomalous buffer shouldn't define the room.
     public static let percentile = 0.10
 
-    /// ~60s at the real ~10 Hz tap rate. The recording cap is 10 minutes, and a
-    /// floor from nine minutes ago is not this room any more.
+    /// ~60s at the real ~10 Hz tap rate. The recording cap is 3 minutes, and a
+    /// floor from two minutes ago is not this room any more.
     private let capacity: Int
     private var samples: [Double] = []
 

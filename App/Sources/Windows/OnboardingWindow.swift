@@ -840,7 +840,7 @@ private struct TryItScreen: View {
                 } else if celebrated {
                     ConfettiBurst()
                         .frame(height: 40)
-                    Text("You just dictated \(text.split(separator: " ").count) words. That's the whole trick.")
+                    Text("You just dictated \(text.wordCount) words. That's the whole trick.")
                         .font(JotUI.TypeScale.body())
                         .foregroundStyle(JotUI.Colors.onSurfaceVariant)
                 }
@@ -860,7 +860,7 @@ private struct TryItScreen: View {
             .animation(JotMotion.expressiveDefaultSpatial, value: revealRaw)
         }
         .onChange(of: text) { _, newValue in
-            if !celebrated, newValue.split(separator: " ").count >= 2 {
+            if !celebrated, newValue.wordCount >= 2 {
                 celebrated = true
             }
             if hasWords, fetchTask == nil {

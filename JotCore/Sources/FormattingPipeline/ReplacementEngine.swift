@@ -35,9 +35,11 @@ public enum ReplacementEngine {
         // Longest wrong-form first so "gemini api" wins over "gemini".
         for rule in rules.sorted(by: { $0.wrong.count > $1.wrong.count }) {
             guard !rule.wrong.isEmpty else { continue }
-            // Lookarounds instead of \b: word boundaries silently never match when
-            // the wrong form starts/ends with punctuation ("e.g.", "c++") (audit L21).
-            let pattern = "(?<![\\w])\(NSRegularExpression.escapedPattern(for: rule.wrong))(?![\\w])"
+            // Not \b: it never matches when the wrong form starts/ends with
+            // punctuation ("e.g.", "c++") (audit L21), and it counts CJK as word
+            // characters, so nothing inside a Chinese sentence ever matched.
+            let word = "[\\w&&[^\\p{Han}\\p{Hiragana}\\p{Katakana}]]"
+            let pattern = "(?:(?<!\(word))|(?!\(word)))\(NSRegularExpression.escapedPattern(for: rule.wrong))(?:(?!\(word))|(?<!\(word)))"
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
             let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
             for match in matches {

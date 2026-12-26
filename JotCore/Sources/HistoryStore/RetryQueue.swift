@@ -57,7 +57,23 @@ public final class RetryQueue {
         Task { await drain() } // launch drain
     }
 
-    public func drain() async {
+    /// Sessions the app died in the middle of rejoin the queue. `process` sorts
+    /// them out: transcript already there, audio missing, or transcribe again.
+    /// `launch` keeps a dictation started while the app was still loading out.
+    public func requeueInterrupted(before launch: Date) {
+        for record in store.interruptedRecords() where record.startedAt < launch {
+            guard var meta = SessionMeta.read(from: record.folderURL) else { continue }
+            meta.status = .queuedForRetry
+            meta.write(to: record.folderURL)
+            store.upsert(meta: meta, folder: record.folderURL)
+        }
+    }
+
+    /// `serviceIsUp`: a dictation just succeeded, so a row that still fails is
+    /// itself the problem — fail it (manual Retry stays) and move on, instead of
+    /// letting it block every row behind it. Otherwise the service may simply be
+    /// down: stop at the first failure and keep the queue as it is.
+    public func drain(serviceIsUp: Bool = false) async {
         guard !draining else { return }
         draining = true
         defer { draining = false }
@@ -67,7 +83,7 @@ public final class RetryQueue {
         var recoveredCount = 0
 
         for record in retryable {
-            switch await process(record) {
+            switch await process(record, serviceIsUp: serviceIsUp) {
             case .recovered:
                 recoveredCount += 1
             case .stillOffline:
@@ -119,7 +135,7 @@ public final class RetryQueue {
 
     private enum ProcessResult { case recovered, stillOffline, blocked(TranscriptionError), failed, skipped }
 
-    private func process(_ record: DictationRecord) async -> ProcessResult {
+    private func process(_ record: DictationRecord, serviceIsUp: Bool = false) async -> ProcessResult {
         let folder = record.folderURL
         guard var meta = SessionMeta.read(from: folder) else { return .skipped }
         // Re-read status from disk: a concurrent path may have finished it already.
@@ -137,11 +153,7 @@ public final class RetryQueue {
         }
         let cafURL = FileLayout.audioCAF(in: folder)
         guard FileManager.default.fileExists(atPath: cafURL.path) else {
-            meta.status = .failed
-            meta.errorCode = "audio_purged"
-            meta.write(to: folder)
-            store.upsert(meta: meta, folder: folder)
-            return .failed
+            return fail(meta, folder, code: "audio_purged")
         }
         do {
             let context = DictationContext(
@@ -166,44 +178,39 @@ public final class RetryQueue {
             return .recovered
         } catch let error as TranscriptionError {
             switch error {
-            case .offline, .network, .timeout, .rateLimitedTransient:
+            case .offline, .rateLimitedTransient:
                 return .stillOffline
+            case .network, .timeout:
+                guard serviceIsUp else { return .stillOffline }
+                return fail(meta, folder, code: "retry_failed")
             case .auth, .rateLimitedDaily:
                 // Account-level wall: NOT this row's fault. Keep its queued
                 // status untouched so the promise survives to the next drain.
                 return .blocked(error)
             case .modelUnavailable(let model, let detail):
-                meta.status = .failed
-                meta.errorCode = "model"
-                meta.errorMessage = detail ?? "model \(model) not accessible"
-                meta.write(to: folder)
-                store.upsert(meta: meta, folder: folder)
-                return .failed
+                return fail(meta, folder, code: "model", message: detail ?? "model \(model) not accessible")
             case .badRequest(let message):
                 // Permanent (audit #3): mark failed so the queue never spins on it.
-                meta.status = .failed
-                meta.errorCode = "bad_request"
-                meta.errorMessage = message
-                meta.write(to: folder)
-                store.upsert(meta: meta, folder: folder)
-                Log.history.warning("RetryQueue: permanent failure for \(meta.id, privacy: .public): \(message, privacy: .public)")
-                return .failed
+                return fail(meta, folder, code: "bad_request", message: message)
             default:
-                meta.status = .failed
-                meta.errorCode = "retry_\(String(describing: error))"
-                meta.write(to: folder)
-                store.upsert(meta: meta, folder: folder)
-                return .failed
+                return fail(meta, folder, code: "retry_\(String(describing: error))")
             }
         } catch {
             // Non-TranscriptionError (e.g. FLAC encode on a corrupt CAF): mark it
             // failed so the queue never spins on it (audit L3).
             Log.history.error("RetryQueue: unexpected error \(error)")
-            meta.status = .failed
-            meta.errorCode = "retry_unexpected"
-            meta.write(to: folder)
-            store.upsert(meta: meta, folder: folder)
-            return .failed
+            return fail(meta, folder, code: "retry_unexpected")
         }
+    }
+
+    private func fail(_ meta: SessionMeta, _ folder: URL, code: String, message: String? = nil) -> ProcessResult {
+        Log.history.warning("RetryQueue: \(meta.id, privacy: .public) failed (\(code, privacy: .public)): \(message ?? "none", privacy: .public)")
+        var meta = meta
+        meta.status = .failed
+        meta.errorCode = code
+        meta.errorMessage = message ?? meta.errorMessage
+        meta.write(to: folder)
+        store.upsert(meta: meta, folder: folder)
+        return .failed
     }
 }
