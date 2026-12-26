@@ -33,6 +33,9 @@ enum PillState: Equatable {
 final class PillModel: ObservableObject {
     @Published var state: PillState = .idleDot
     @Published var level: Float = 0
+    /// The pill appears on key-down; the mic is live a beat later. The waveform
+    /// stays dim until then, so nobody is invited to talk to a closed mic.
+    @Published var micLive = false
     @Published var elapsed: TimeInterval = 0
     /// Still-working slow state (>3s in processing — TimeoutPolicy.slowStateUI).
     @Published var slow = false

@@ -69,6 +69,8 @@ struct PillView: View {
                             .transition(.opacity)
                     }
                     WaveformView(level: model.level, processing: false)
+                        .opacity(model.micLive ? 1 : 0.35)
+                        .animation(JotMotion.defaultEffects, value: model.micLive)
                     if locked {
                         stopButton
                     }

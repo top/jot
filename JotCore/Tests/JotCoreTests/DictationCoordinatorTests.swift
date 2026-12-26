@@ -131,9 +131,12 @@ final class DictationCoordinatorTests: XCTestCase {
 
     private var lastCoordinator: DictationCoordinator?
 
-    /// Drain the deferred engine start (begin queues it one main-actor tick out
-    /// so the pill can paint before the engine blocks — the latency fix).
+    /// Drain queued main-actor work, waiting out the engine start (it runs on a
+    /// background thread, so yielding alone cannot finish it).
     private func pump() async {
+        for _ in 0..<500 where lastCoordinator?.state == .warming {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
         for _ in 0..<8 { await Task.yield() }
     }
 
@@ -783,5 +786,45 @@ extension DictationCoordinatorTests {
             await settle()
             XCTAssertEqual(c.state, .done(.inserted))
         }
+    }
+
+    // MARK: Slow microphones
+
+    /// A mic that takes 200ms to start must not hold up the main thread (the
+    /// pill paints there), and a release during that time must not stop the
+    /// engine while it is still starting.
+    func testSlowMicStartNeverBlocksMainOrOverlapsStop() async {
+        final class SlowStart: AudioCapturing, @unchecked Sendable {
+            var onLevel: ((Float) -> Void)?
+            var onDeviceChange: ((String) -> Void)?
+            var onWriteFailure: (() -> Void)?
+            var onEngineDied: ((String) -> Void)?
+            var started = false
+            var stoppedAfterStart: Bool?
+            func start(writingTo url: URL, pcmSink: (@Sendable (Data) -> Void)?) throws {
+                XCTAssertFalse(Thread.isMainThread)
+                Thread.sleep(forTimeInterval: 0.2)
+                started = true
+            }
+            func stop() async -> AudioCaptureResult {
+                stoppedAfterStart = started
+                return AudioCaptureResult(framesWritten: 16_000, durationSeconds: 1)
+            }
+        }
+        let slow = SlowStart()
+        let c = DictationCoordinator(
+            audioFactory: { slow }, transcription: FakeTranscription(), insertion: FakeInserter(),
+            noiseHandlingEnabled: { false }, secureInputActive: { false }
+        )
+        lastCoordinator = c
+        let pressed = Date()
+        c.handle(.begin)
+        await Task.yield()
+        XCTAssertEqual(c.state, .warming)
+        XCTAssertLessThan(Date().timeIntervalSince(pressed), 0.1)
+        c.handle(.finalize)
+        await settle()
+        XCTAssertEqual(slow.stoppedAfterStart, true)
+        XCTAssertEqual(c.state, .done(.inserted))
     }
 }

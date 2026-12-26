@@ -574,6 +574,7 @@ final class DictationController {
             correctionHoldUntil = .distantPast
             // The bubble keeps the last dictation up through the success badge;
             // a new session starts it clean.
+            hud.model.micLive = false
             hud.model.partial = ""
             hud.model.corrected = ""
             hud.model.correction = []
@@ -585,6 +586,7 @@ final class DictationController {
             onStatusItemState?(.listening)
 
         case .recording(let locked):
+            hud.model.micLive = true
             if case .recording(false) = previousState, locked {
                 earcons.play(.lock)
             }

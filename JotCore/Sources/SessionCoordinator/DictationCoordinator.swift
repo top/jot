@@ -87,6 +87,8 @@ public final class DictationCoordinator: ObservableObject {
     /// The in-flight transcription task — cancelled when the user cancels the
     /// session (audit L8: Esc previously left the network work running).
     private var inFlightTask: Task<Void, Never>?
+    /// The engine coming up off the main thread.
+    private var startTask: Task<Void, Error>?
     /// The engine teardown a finalize started. Esc can land before it finishes,
     /// and only its result knows how long the recording really was.
     private var stopTask: Task<AudioCaptureResult, Never>?
@@ -216,8 +218,7 @@ public final class DictationCoordinator: ObservableObject {
         case .begin:
             return beginSession()
         case .lockIn:
-            // Engine start is deferred a tick (and Bluetooth mics take longer):
-            // a lock arriving during warming must not be dropped — latch it and
+            // The mic takes a moment to come up: a lock arriving during warming must not be dropped — latch it and
             // apply the moment the engine reports started.
             if state == .warming {
                 pendingLockIn = true
@@ -308,6 +309,7 @@ public final class DictationCoordinator: ObservableObject {
         coachingHint = nil
         pendingLockIn = false // never inherit a stale latch from a dead session
         stopTask = nil
+        latestLevel = 0 // the last session's final level is not this one's
         apply(.hotkeyBegin)
 
         let id = UUID()
@@ -353,13 +355,10 @@ public final class DictationCoordinator: ObservableObject {
             }
             // Prewarm-on-keydown: engine starts before grammar classification so
             // t=0 audio is never lost (VoiceInk #687 is the canonical race).
-            // Deferred ONE runloop turn: engine.start() blocks the main thread
-            // (hundreds of ms on a Bluetooth mic renegotiating into headset
-            // mode), and the pill cannot paint until this function returns —
-            // the key press must be acknowledged instantly (dogfood).
-            Task { @MainActor [weak self] in
-                self?.startCaptureIfStillWarming(capture, sessionID: id, folder: folder)
-            }
+            // Off the main thread: engine.start() blocks for as long as the
+            // hardware takes (240–400ms on a USB or Bluetooth mic), and the pill
+            // could not paint until it returned.
+            startCapture(capture, sessionID: id, folder: folder)
             return true
         } catch {
             Log.audio.error("session setup failed: \(error)")
@@ -370,43 +369,52 @@ public final class DictationCoordinator: ObservableObject {
         }
     }
 
-    /// The deferred half of beginSession. The session may already be gone by
-    /// the time this runs (Esc during warming, a blip release) — starting the
-    /// mic for a dead session would record with no session to own the audio.
-    private func startCaptureIfStillWarming(_ capture: AudioCapturing, sessionID: UUID, folder: URL) {
-        guard session?.id == sessionID, self.capture === capture, state == .warming else {
-            Log.audio.info("engine start skipped — session moved on before the mic came up")
-            return
-        }
-        do {
-            // Latched once, here: the user flipping the setting mid-dictation
-            // must not start a preview halfway through a recording.
-            let live = makeLiveSession(session?.context ?? DictationContext())
-            liveSession = live
+    private func startCapture(_ capture: AudioCapturing, sessionID: UUID, folder: URL) {
+        // Latched once, here: the user flipping the setting mid-dictation
+        // must not start a preview halfway through a recording.
+        let live = makeLiveSession(session?.context ?? DictationContext())
+        liveSession = live
 
-            var sink: (@Sendable (Data) -> Void)?
-            if let live {
-                sink = { [weak live] pcm in live?.enqueue(pcm) }
-                partialPump?.cancel()
-                partialPump = Task { [weak self] in
-                    for await text in live.partials {
-                        guard let self else { return }
-                        // Late partials from a session the user already ended
-                        // must not paint over the next one — same stale-session
-                        // guard the transcript completion paths use.
-                        guard self.session?.id == sessionID else { return }
-                        self.partialTranscript = text
-                    }
+        var sink: (@Sendable (Data) -> Void)?
+        if let live {
+            sink = { [weak live] pcm in live?.enqueue(pcm) }
+            partialPump?.cancel()
+            partialPump = Task { [weak self] in
+                for await text in live.partials {
+                    guard let self else { return }
+                    // Late partials from a session the user already ended
+                    // must not paint over the next one — same stale-session
+                    // guard the transcript completion paths use.
+                    guard self.session?.id == sessionID else { return }
+                    self.partialTranscript = text
                 }
             }
-            try capture.start(writingTo: FileLayout.audioCAF(in: folder), pcmSink: sink)
+        }
+        // Nothing else touches the engine until this finishes: every stop goes
+        // through `stopEngine`, which waits for it.
+        nonisolated(unsafe) let engine = capture
+        let starting = Task.detached(priority: .userInitiated) { [sink] in
+            try engine.start(writingTo: FileLayout.audioCAF(in: folder), pcmSink: sink)
+        }
+        startTask = starting
+        Task { @MainActor [weak self] in
+            self?.captureDidStart(await starting.result, sessionID: sessionID)
+        }
+    }
+
+    private func captureDidStart(_ result: Result<Void, Error>, sessionID: UUID) {
+        // Released or cancelled while the mic was coming up: that path owns the
+        // engine now, and judges it by the frames it actually captured.
+        guard session?.id == sessionID, state == .warming else { return }
+        switch result {
+        case .success:
             apply(.engineStarted)
             if pendingLockIn {
                 pendingLockIn = false
                 apply(.lockIn)
             }
             startCapTimers()
-        } catch {
+        case .failure(let error):
             Log.audio.error("audio engine failed to start: \(error)")
             // Honest failure taxonomy: "Mic didn't start" is wrong advice on a
             // Mac with no input device at all. And zero frames were captured, so
@@ -422,6 +430,12 @@ public final class DictationCoordinator: ObservableObject {
             self.capture = nil
             discardSession()
         }
+    }
+
+    /// Stops an engine that may still be starting — the two must never overlap.
+    private static func stopEngine(_ engine: AudioCapturing, after starting: Task<Void, Error>?) async -> AudioCaptureResult {
+        _ = await starting?.result
+        return await engine.stop()
     }
 
     // MARK: - Recording cap (F20) & disk failure (F22)
@@ -502,6 +516,7 @@ public final class DictationCoordinator: ObservableObject {
         // down — tens to hundreds of ms that must not freeze the main actor. The
         // pill is already showing .finalizing, so the wait is visually covered.
         let engine = capture
+        let starting = startTask
         capture = nil
         let wasSpeaking = allowTrailingCapture && latestLevel >= currentTrailingThreshold()
         micLevel = 0
@@ -509,7 +524,8 @@ public final class DictationCoordinator: ObservableObject {
             if wasSpeaking, let engine {
                 await self?.captureTrailingSpeech(from: engine)
             }
-            return await engine?.stop() ?? AudioCaptureResult(framesWritten: 0, durationSeconds: 0)
+            guard let engine else { return AudioCaptureResult(framesWritten: 0, durationSeconds: 0) }
+            return await Self.stopEngine(engine, after: starting)
         }
         stopTask = stopping
         Task { @MainActor [weak self] in
@@ -756,6 +772,7 @@ public final class DictationCoordinator: ObservableObject {
         coachingHint = hint // feedback is immediate; the bookkeeping can wait
 
         let engine = capture
+        let starting = startTask
         let stopping = stopTask
         capture = nil
         stopTask = nil
@@ -766,7 +783,7 @@ public final class DictationCoordinator: ObservableObject {
         // from here on this works on `cancelled`, never on `session`.
         Task { @MainActor [weak self] in
             let result: AudioCaptureResult?
-            if let engine { result = await engine.stop() } else { result = await stopping?.value }
+            if let engine { result = await Self.stopEngine(engine, after: starting) } else { result = await stopping?.value }
             self?.concludeCancelled(cancelled, duration: result?.durationSeconds ?? 0)
         }
     }
