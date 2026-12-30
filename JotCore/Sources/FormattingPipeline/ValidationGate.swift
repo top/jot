@@ -112,6 +112,16 @@ public enum ValidationGate {
         return .ok
     }
 
+    /// The letter count past which `validate` is certain to reject a cleanup, so
+    /// a streamed one can be stopped there. nil = no upper bound (short raws).
+    /// The slack covers number words ("three" counts as "3" in `validate`).
+    static func letterLimit(raw: String) -> Int? {
+        let count = letters(normalize(raw)).count
+        return count >= 12 ? Int(Double(count) * maxLengthRatio) + 16 : nil
+    }
+
+    static func letterCount(_ text: String) -> Int { letters(text).count }
+
     // MARK: - Text plumbing
 
     private static let answerPattern = try! NSRegularExpression(

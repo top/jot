@@ -74,13 +74,93 @@ public actor OpenAIClient {
         return try Self.extractTranscript(from: data)
     }
 
+    /// Streamed, so a dead server is noticed in seconds and a reply that grows
+    /// past `maxLetters` (already certain to be rejected) stops right there.
     /// `maxTokens`: an output budget sized to the input, so a model that starts
     /// answering or rambling stops fast (finish_reason "length" → caller keeps
     /// raw) instead of generating for half a minute.
     public func cleanup(system: String, transcript: String, config: OpenAIConfig,
-                        maxTokens: Int?, deadline: TimeInterval) async throws -> String {
-        try await chat(messages: Self.messages(system: system, user: PromptV1.wrapTranscript(transcript)),
-                       config: config, maxTokens: maxTokens, deadline: deadline)
+                        maxTokens: Int?, maxLetters: Int? = nil, deadline: TimeInterval,
+                        firstByte: TimeInterval = TimeoutPolicy.cleanupFirstByte,
+                        stall: TimeInterval = TimeoutPolicy.cleanupStall) async throws -> String {
+        let body = try Self.chatBody(messages: Self.messages(system: system, user: PromptV1.wrapTranscript(transcript)),
+                                     config: config, maxTokens: maxTokens, stream: true)
+        let request = try postRequest(path: "chat/completions", body: body, contentType: "application/json",
+                                      config: config, deadline: deadline)
+        let progress = Progress()
+        return try await Self.mappingURLErrors {
+            try await withThrowingTaskGroup(of: String.self) { [session] group in
+                group.addTask {
+                    let (bytes, response) = try await session.bytes(for: request, delegate: SlowRequestLogger.shared)
+                    return try await Self.readCompletion(bytes, response: response, model: config.llmModel,
+                                                         maxLetters: maxLetters, progress: progress)
+                }
+                group.addTask {
+                    let started = Date()
+                    while true {
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        let quiet = progress.last.map { Date().timeIntervalSince($0) > stall }
+                            ?? (Date().timeIntervalSince(started) > firstByte)
+                        if quiet || Date().timeIntervalSince(started) > deadline { throw DeadlineExceeded() }
+                    }
+                }
+                defer { group.cancelAll() }
+                return try await group.next()!
+            }
+        }
+    }
+
+    /// Loads the model and fills its prompt cache; the answer is thrown away.
+    public func warmUp(system: String, config: OpenAIConfig) async throws {
+        let body = try Self.chatBody(messages: Self.messages(system: system, user: PromptV1.wrapTranscript("")),
+                                     config: config, maxTokens: 1, stream: false)
+        _ = try await post(path: "chat/completions", body: body, contentType: "application/json",
+                           config: config, model: config.llmModel, deadline: TimeoutPolicy.warmUp)
+    }
+
+    /// When the last line of a stream arrived.
+    private final class Progress: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date: Date?
+        var last: Date? { lock.lock(); defer { lock.unlock() }; return date }
+        func tick() { lock.lock(); date = Date(); lock.unlock() }
+    }
+
+    private static func readCompletion(_ bytes: URLSession.AsyncBytes, response: URLResponse, model: String,
+                                       maxLetters: Int?, progress: Progress) async throws -> String {
+        guard let http = response as? HTTPURLResponse else { throw TranscriptionError.network("non-http") }
+        // Errors, and servers that ignore `stream`, answer with one JSON document.
+        let streamed = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("event-stream") == true
+        guard streamed, (200...299).contains(http.statusCode) else {
+            var data = Data()
+            for try await byte in bytes { data.append(byte) }
+            try checkResponse(status: http.statusCode, data: data, model: model)
+            return try extractCompletion(from: data)
+        }
+        var text = "", letters = 0, finished = false
+        for try await line in bytes.lines {
+            // Not on ": keep-alive" comments: those mean waiting, not progress.
+            guard line.hasPrefix("data:") else { continue }
+            progress.tick()
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { finished = true; break }
+            guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else { continue }
+            if object["error"] != nil { throw TranscriptionError.network("stream_error") }
+            guard let choice = (object["choices"] as? [[String: Any]])?.first else { continue }
+            if let delta = (choice["delta"] as? [String: Any])?["content"] as? String {
+                text += delta
+                letters += ValidationGate.letterCount(delta)
+                if let maxLetters, letters > maxLetters { throw TranscriptionError.network("overlong_completion") }
+            }
+            if let reason = choice["finish_reason"] as? String {
+                guard reason != "length" else { throw TranscriptionError.network("truncated_completion") }
+                finished = true
+            }
+        }
+        // A connection that drops mid-answer ends the stream just as quietly as
+        // a finished one; half a cleanup must never replace the whole transcript.
+        guard finished else { throw TranscriptionError.network("truncated_completion") }
+        return text
     }
 
     /// One-step mode: the audio rides inside a chat/completions request as an
@@ -101,23 +181,27 @@ public actor OpenAIClient {
 
     private func chat(messages: [[String: Any]], config: OpenAIConfig, maxTokens: Int?,
                       deadline: TimeInterval) async throws -> String {
-        var payload = Self.chatPayload(messages: messages, config: config)
+        let body = try Self.chatBody(messages: messages, config: config, maxTokens: maxTokens, stream: false)
+        let data = try await post(path: "chat/completions", body: body, contentType: "application/json",
+                                  config: config, model: config.llmModel, deadline: deadline)
+        return try Self.extractCompletion(from: data)
+    }
+
+    private static func chatBody(messages: [[String: Any]], config: OpenAIConfig, maxTokens: Int?, stream: Bool) throws -> Data {
+        var payload = chatPayload(messages: messages, config: config)
+        payload["stream"] = stream
         // Reasoning tokens count against max_tokens; with thinking on, a cap
         // would cut the answer off, so only bound the no-thinking case.
         if let maxTokens, !(config.llmThinkingEnabled && config.llmThinkingControl != .none) {
             payload["max_tokens"] = maxTokens
         }
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        let data = try await post(path: "chat/completions", body: body, contentType: "application/json",
-                                  config: config, model: config.llmModel, deadline: deadline)
-        return try Self.extractCompletion(from: data)
+        return try JSONSerialization.data(withJSONObject: payload)
     }
 
     static func chatPayload(messages: [[String: Any]], config: OpenAIConfig) -> [String: Any] {
         var payload: [String: Any] = [
             "model": config.llmModel,
             "messages": messages,
-            "stream": false,
             // Cleanup has one right answer; sampling only adds variance (the
             // same prompt flipped between Chinese and an English translation).
             "temperature": 0,
@@ -186,31 +270,43 @@ public actor OpenAIClient {
         return request
     }
 
-    private func post(path: String, body: Data, contentType: String, config: OpenAIConfig,
-                      model: String, deadline: TimeInterval) async throws -> Data {
+    private func postRequest(path: String, body: Data, contentType: String, config: OpenAIConfig,
+                             deadline: TimeInterval) throws -> URLRequest {
         guard let endpoint = config.endpoint else { throw TranscriptionError.badRequest("Enter a valid Base URL.") }
         var request = request(endpoint, path, timeout: deadline)
         request.httpMethod = "POST"
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await Self.withDeadline(seconds: deadline) { [session, request] in
+        return request
+    }
+
+    private func post(path: String, body: Data, contentType: String, config: OpenAIConfig,
+                      model: String, deadline: TimeInterval) async throws -> Data {
+        let request = try postRequest(path: path, body: body, contentType: contentType, config: config, deadline: deadline)
+        let (data, response) = try await Self.mappingURLErrors { [session] in
+            try await Self.withDeadline(seconds: deadline) {
                 try await session.data(for: request, delegate: SlowRequestLogger.shared)
-            }
-        } catch is DeadlineExceeded {
-            throw TranscriptionError.timeout
-        } catch let error as URLError {
-            switch error.code {
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed: throw TranscriptionError.offline
-            case .timedOut: throw TranscriptionError.timeout
-            default: throw TranscriptionError.network(error.code.rawValue.description)
             }
         }
         guard let http = response as? HTTPURLResponse else { throw TranscriptionError.network("non-http") }
         try Self.checkResponse(status: http.statusCode, data: data, model: model)
         return data
+    }
+
+    private static func mappingURLErrors<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch is DeadlineExceeded {
+            throw TranscriptionError.timeout
+        } catch let error as URLError {
+            switch error.code {
+            // Ours, not the network's: no retry, and the pooled connection stays.
+            case .cancelled: throw CancellationError()
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed: throw TranscriptionError.offline
+            case .timedOut: throw TranscriptionError.timeout
+            default: throw TranscriptionError.network(error.code.rawValue.description)
+            }
+        }
     }
 
     static func checkResponse(status: Int, data: Data, model: String) throws {

@@ -74,7 +74,7 @@ final class DictationController {
             // Latched per dictation by the coordinator; nil = plain batch upload.
             makeLiveSession: { context in
                 guard SettingsStore().experimentalLiveTranscription else { return nil }
-                return SegmentedLiveTranscriber.make(service: service, context: context)
+                return LiveTranscriber.make(service: service, context: context)
             }
         )
     }

@@ -12,6 +12,9 @@ import Foundation
 /// mid-word in noisy rooms.
 public struct SpeechSegmenter: Sendable {
     public struct Config: Sendable {
+        /// Judge "is there speech" by the stricter test of `bufferMayHaveSpeech`
+        /// instead of `minSpeechSeconds`.
+        public var keepsDoubtfulAudio = false
         /// Never cut before this much audio: tiny clips cost accuracy (and
         /// Whisper-style models guess the language from each clip alone).
         public var minSeconds: Double = 3
@@ -35,17 +38,41 @@ public struct SpeechSegmenter: Sendable {
         public var floorCeilingDB: Double = -40
 
         public init() {}
+
+        /// Pieces whose text is FINAL. Long enough that an ordinary dictation is
+        /// recognised whole, and a long one breaks only at a real pause after
+        /// 45s — short clips come back as closed sentences mid-thought. Only
+        /// certain silence is dropped: a lost word costs more than a wasted
+        /// request, but models given silence recite the vocabulary hint.
+        public static var finalPieces: Config {
+            var config = Config()
+            config.minSeconds = 45
+            config.maxSeconds = 75
+            config.forcedCutWindowSeconds = 15
+            config.minSpeechSeconds = 0
+            config.keepsDoubtfulAudio = true
+            return config
+        }
     }
 
     public static let bytesPerSecond = 32_000
 
     private let config: Config
-    private var buffer = Data()
+    /// Audio since the last cut.
+    public private(set) var buffer = Data()
     /// One entry per appended chunk of the current segment: byte offset where it
     /// ends, its level, and whether it counted as speech.
     private var chunks: [(end: Int, db: Double, speech: Bool)] = []
+    /// Per chunk of `chunks`: not surely quiet.
+    private var doubtful: [Bool] = []
     private var recentDB: [Double] = []
     private var silentBytes = 0
+    /// How long the stream has been quiet, and whether the newest chunk was speech.
+    public var silentSeconds: Double { Self.seconds(silentBytes) }
+    public private(set) var lastChunkWasSpeech = false
+    /// Stricter than `!lastChunkWasSpeech`: the newest chunk is as quiet as the
+    /// quietest recent moment, so not even a mumbled last word is in it.
+    public private(set) var lastChunkWasSurelyQuiet = true
 
     public init(config: Config = Config()) {
         self.config = config
@@ -60,8 +87,11 @@ public struct SpeechSegmenter: Sendable {
         let sorted = recentDB.sorted()
         let floor = min(sorted[Int(Double(sorted.count - 1) * 0.2)], config.floorCeilingDB)
         let speech = db > max(floor + config.floorMarginDB, config.absoluteSpeechDB)
+        lastChunkWasSpeech = speech
+        lastChunkWasSurelyQuiet = db <= max(sorted[0] + config.floorMarginDB, config.absoluteSpeechDB)
         buffer.append(pcm)
         chunks.append((buffer.count, db, speech))
+        doubtful.append(!lastChunkWasSurelyQuiet)
         silentBytes = speech ? 0 : silentBytes + pcm.count
 
         let duration = Self.seconds(buffer.count)
@@ -85,7 +115,9 @@ public struct SpeechSegmenter: Sendable {
         let head = chunks[...index]
         let offset = head.last!.end
         let segment = buffer.prefix(offset)
-        let hasSpeech = speechSeconds(in: head) >= config.minSpeechSeconds
+        let hasSpeech = config.keepsDoubtfulAudio
+            ? mayHaveSpeech(upTo: index) : speechSeconds(in: head) >= config.minSpeechSeconds
+        doubtful.removeFirst(index + 1)
         buffer = Data(buffer.dropFirst(offset))
         chunks = chunks[(index + 1)...].map { ($0.end - offset, $0.db, $0.speech) }
         silentBytes = 0
@@ -95,6 +127,17 @@ public struct SpeechSegmenter: Sendable {
             previousEnd = chunk.end
         }
         return hasSpeech ? Data(segment) : nil
+    }
+
+    /// False only when everything since the last cut is surely silence.
+    public var bufferMayHaveSpeech: Bool { mayHaveSpeech(upTo: chunks.count - 1) }
+
+    /// Speech, or 0.2s in a row that might be. A single 0.1s blip below the
+    /// speech level is the room — except at the very end, where it may be a
+    /// word starting.
+    private func mayHaveSpeech(upTo last: Int) -> Bool {
+        guard last >= 0 else { return false }
+        return (0...last).contains { chunks[$0].speech || (doubtful[$0] && ($0 == last || doubtful[$0 + 1])) }
     }
 
     private func speechSeconds(in slice: ArraySlice<(end: Int, db: Double, speech: Bool)>) -> Double {

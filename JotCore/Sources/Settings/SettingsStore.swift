@@ -220,8 +220,8 @@ public struct SettingsStore: Sendable {
         Self.set(enabled, forKey: "oneStepAudioChat")
     }
 
-    /// Experimental: a text preview in the HUD while the user is still talking.
-    /// Display only — the result always comes from the whole recording.
+    /// Experimental: recognise while the user is still talking — the words show
+    /// in the HUD, and the result is usually ready at key-up. See `LiveTranscriber`.
     public var experimentalLiveTranscription: Bool {
         Self.defaults.bool(forKey: "experimentalLiveTranscription")
     }

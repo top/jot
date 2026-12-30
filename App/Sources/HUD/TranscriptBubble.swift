@@ -80,7 +80,8 @@ private struct BubbleContent: View {
     }
 
     private func line(_ string: String) -> some View {
-        Text(string)
+        // One line shows ~70 characters; laying out an hour of text to clip it is waste.
+        Text(string.count > 200 ? "…" + string.suffix(200) : string)
             .font(TranscriptBubble.font)
             .lineLimit(1)
             .truncationMode(.head) // the newest words matter most

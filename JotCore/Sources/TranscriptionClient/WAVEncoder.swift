@@ -41,6 +41,21 @@ public enum WAVEncoder {
         return out
     }
 
+    /// Reads a recording as raw 16kHz mono Int16 chunks (0.1s each), never
+    /// holding more than one in memory.
+    static func forEachPCMChunk(cafURL: URL, _ body: (Data) async throws -> Void) async throws {
+        let reader = try AVAudioFile(forReading: cafURL, commonFormat: .pcmFormatInt16, interleaved: true)
+        guard reader.processingFormat.sampleRate == 16_000, reader.processingFormat.channelCount == 1,
+              let chunk = AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: 1_600) else {
+            throw EncodeError.readFailed("not 16kHz mono")
+        }
+        while reader.framePosition < reader.length {
+            try reader.read(into: chunk)
+            guard chunk.frameLength > 0, let samples = chunk.int16ChannelData?[0] else { break }
+            try await body(Data(bytes: samples, count: Int(chunk.frameLength) * 2))
+        }
+    }
+
     public static func encode(cafURL: URL, wavURL: URL) throws -> Output {
         let started = Date()
         try? FileManager.default.removeItem(at: wavURL)

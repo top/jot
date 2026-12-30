@@ -6,6 +6,7 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
     private let injectedSession: URLSession?
     private let lock = NSLock()
     private var sessionsByProvider: [String: URLSession] = [:]
+    private var lastPolishContact = Date.distantPast
 
     public init(
         settings: SettingsStore = SettingsStore(),
@@ -120,46 +121,129 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
         )
     }
 
+    /// A stretch of the recording, recognised and (when asked) polished.
+    struct Piece: Sendable {
+        var raw: String
+        var cleaned: String
+        var modelID: String
+    }
+
     public func transcribe(audioURL: URL, durationSeconds: Double, context: DictationContext) async throws -> TranscriptionResult {
         let startTime = Date()
         let p = pipeline()
         guard p.isReady else { throw TranscriptionError.auth }
         Log.transcription.info("Pipeline start: oneStep=\(p.oneStep), asrProvider=\(p.asr.providerId, privacy: .public), asrModel=\(p.asr.config.asrModel, privacy: .public), cleanupEnabled=\(p.cleanupEnabled)")
-
-        let wavURL = audioURL.deletingLastPathComponent().appendingPathComponent("audio.wav")
-        defer { try? FileManager.default.removeItem(at: wavURL) }
-        let encoded = try WAVEncoder.encode(cafURL: audioURL, wavURL: wavURL)
-        let audio = try Data(contentsOf: encoded.url)
         let tone = PromptV1.toneCategory(forBundleID: context.targetAppBundleID)
+        var pieces: [Piece] = []
+        // Same pieces a live dictation is cut into: models and servers cap how
+        // much audio one request may carry, recordings do not.
+        if durationSeconds > SpeechSegmenter.Config.finalPieces.maxSeconds {
+            var segmenter = SpeechSegmenter(config: .finalPieces)
+            func send(_ pcm: Data) async throws {
+                do { pieces.append(try await piece(pcm: pcm, pipeline: p, tone: tone)) } catch TranscriptionError.emptyTranscript {}
+            }
+            try await WAVEncoder.forEachPCMChunk(cafURL: audioURL) { chunk in
+                for pcm in segmenter.append(chunk) { try await send(pcm) }
+            }
+            if segmenter.bufferMayHaveSpeech { try await send(segmenter.buffer) }
+        } else {
+            let wavURL = audioURL.deletingLastPathComponent().appendingPathComponent("audio.wav")
+            defer { try? FileManager.default.removeItem(at: wavURL) }
+            let encoded = try WAVEncoder.encode(cafURL: audioURL, wavURL: wavURL)
+            pieces = [try await piece(wav: Data(contentsOf: encoded.url), seconds: durationSeconds, pipeline: p, tone: tone)]
+        }
+        let result = try result(pieces, pipeline: p)
+        Log.transcription.notice("Pipeline completed in \(Self.elapsed(since: startTime), privacy: .public)")
+        return result
+    }
 
+    /// Loads the polish model while the user is still talking. Skipped when it
+    /// answered recently: a loaded model gains nothing.
+    public func warmUp(context: DictationContext) {
+        let p = pipeline()
+        guard p.cleanupEnabled, !p.oneStep, p.llmReady else { return }
+        let due = lock.withLock {
+            guard Date().timeIntervalSince(lastPolishContact) > 300 else { return false }
+            lastPolishContact = Date()
+            return true
+        }
+        guard due else { return }
+        let system = Self.polishPrompt(p, tone: PromptV1.toneCategory(forBundleID: context.targetAppBundleID))
+        let client = OpenAIClient(apiKey: p.llm.key, session: session(forProviderId: p.llm.providerId))
+        Task.detached(priority: .utility) {
+            let started = Date()
+            do {
+                try await client.warmUp(system: system, config: p.llm.config)
+                Log.transcription.notice("LLM warm-up in \(Self.elapsed(since: started), privacy: .public)")
+            } catch {
+                Log.transcription.notice("LLM warm-up failed (\(String(describing: error), privacy: .public))")
+            }
+        }
+    }
+
+    private static func polishPrompt(_ p: Pipeline, tone: PromptV1.ToneCategory) -> String {
+        PromptV1.cleanupPrompt(tone: tone, activePromptText: p.activePromptText,
+                               vocabulary: p.vocabulary, spellings: p.spellings)
+    }
+
+    // MARK: - Stages (shared by the batch path and LiveTranscriber)
+
+    func piece(pcm: Data, pipeline p: Pipeline, tone: PromptV1.ToneCategory, known: Piece? = nil,
+               shouldPolish: @Sendable () -> Bool = { true },
+               onRaw: @Sendable (String) -> Void = { _ in }) async throws -> Piece {
+        try await piece(wav: WAVEncoder.wav(pcm16kMono: pcm), seconds: SpeechSegmenter.seconds(pcm.count),
+                        pipeline: p, tone: tone, known: known, shouldPolish: shouldPolish, onRaw: onRaw)
+    }
+
+    /// Audio → text. `onRaw` fires as soon as the words are known; `shouldPolish`
+    /// is asked after that, so a pass the user has talked past stops there. `known`:
+    /// an earlier answer, taken as is when the words turn out the same.
+    private func piece(wav: Data, seconds: Double, pipeline p: Pipeline, tone: PromptV1.ToneCategory, known: Piece? = nil,
+                       shouldPolish: @Sendable () -> Bool = { true },
+                       onRaw: @Sendable (String) -> Void = { _ in }) async throws -> Piece {
         if p.oneStep {
             do {
-                let text = try await oneStepText(wav: audio, seconds: durationSeconds, pipeline: p, tone: tone)
-                Log.transcription.notice("One-step completed in \(Self.elapsed(since: startTime), privacy: .public)")
+                let text = try await oneStepText(wav: wav, seconds: seconds, pipeline: p, tone: tone)
+                onRaw(text)
                 // ponytail: no raw reference in one-step — raw == cleaned, so the
                 // history diff is empty and ValidationGate can't run; plausibleLength
                 // is the only guard. Ask for {raw, clean} JSON if that proves too weak.
-                return result(raw: text, cleaned: text, modelID: p.oneStepModelID, pipeline: p)
+                return Piece(raw: text, cleaned: text, modelID: p.oneStepModelID)
             } catch let error as TranscriptionError where p.asrReady && Self.shouldFallBack(error) {
                 // Two-step is the safety net: same audio, separate ASR model.
                 Log.transcription.notice("One-step failed (\(String(describing: error), privacy: .public)); falling back to two-step")
                 resetConnections(forProviderId: p.llm.providerId)
             }
         }
-
-        let raw = try await asrText(wav: audio, seconds: durationSeconds, pipeline: p)
+        let raw = try await asrText(wav: wav, seconds: seconds, pipeline: p)
         guard !raw.isEmpty else { throw TranscriptionError.emptyTranscript }
-        let polished = p.cleanupEnabled ? try await polish(raw: raw, pipeline: p, tone: tone) : nil
+        onRaw(raw)
+        if let known, known.raw == raw { return known }
+        let polished = p.cleanupEnabled && shouldPolish() ? try await polish(raw: raw, pipeline: p, tone: tone) : nil
         try Task.checkCancellation()
-        Log.transcription.notice("Pipeline completed in \(Self.elapsed(since: startTime), privacy: .public)")
-        return result(raw: raw, cleaned: polished ?? raw,
-                      modelID: polished == nil ? p.twoStepModelID : p.polishedModelID, pipeline: p)
+        return Piece(raw: raw, cleaned: polished ?? raw, modelID: polished == nil ? p.twoStepModelID : p.polishedModelID)
     }
 
-    // MARK: - Stages (shared by the batch path and SegmentedLiveTranscriber)
+    /// Joins the pieces into the dictation. Throws when nobody spoke.
+    func result(_ pieces: [Piece], pipeline p: Pipeline) throws -> TranscriptionResult {
+        guard !pieces.isEmpty else { throw TranscriptionError.emptyTranscript }
+        return TranscriptionResult(
+            rawTranscript: Self.join(pieces.map(\.raw)),
+            cleanedTranscript: ReplacementEngine.apply(p.rules, to: Self.join(pieces.map(\.cleaned))),
+            // The polished one if any piece was: "asr+llm" is the longer name.
+            modelID: pieces.map(\.modelID).max { $0.count < $1.count }!)
+    }
 
-    func result(raw: String, cleaned: String, modelID: String, pipeline p: Pipeline) -> TranscriptionResult {
-        TranscriptionResult(rawTranscript: raw, cleanedTranscript: ReplacementEngine.apply(p.rules, to: cleaned), modelID: modelID)
+    /// A space between pieces, except next to Chinese or Japanese text.
+    static func join(_ texts: [String]) -> String {
+        func isCJK(_ c: Character?) -> Bool {
+            guard let scalar = c?.unicodeScalars.first else { return true } // nothing to separate
+            return scalar.properties.isIdeographic || (0x3000...0x30FF).contains(scalar.value)
+                || (0xFF00...0xFFEF).contains(scalar.value)
+        }
+        return texts.reduce(into: "") { joined, text in
+            joined += (isCJK(joined.last) || isCJK(text.first) ? "" : " ") + text
+        }
     }
 
     /// The ASR model's transcript, trimmed (may be empty).
@@ -170,9 +254,23 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
                 .transcribe(wavData: wav, config: p.asr.config, vocabulary: p.vocabulary,
                             deadline: TimeoutPolicy.overallDeadline(audioDuration: seconds))
         }
-        let text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isVocabularyEcho(text, of: p.vocabulary) {
+            Log.transcription.notice("ASR recited the vocabulary hint; treating it as no speech")
+            text = ""
+        }
         Log.transcription.notice("ASR \(String(format: "%.1f", seconds), privacy: .public)s audio in \(Self.elapsed(since: started), privacy: .public) (\(text.count) chars)")
         return text
+    }
+
+    /// Given no speech, ASR models recite the hint they were sent. Three or more
+    /// terms, nothing else, in the dictionary's own order: nobody dictated that.
+    static func isVocabularyEcho(_ text: String, of vocabulary: [String]) -> Bool {
+        func key(_ s: some StringProtocol) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        let said = text.split(whereSeparator: { ",，、\n".contains($0) }).map(key).filter { !$0.isEmpty }
+        let terms = vocabulary.map(key)
+        guard said.count >= 3, terms.count >= said.count else { return false }
+        return (0...(terms.count - said.count)).contains { Array(terms[$0..<($0 + said.count)]) == said }
     }
 
     /// One-step: the chat model hears the audio and returns polished text.
@@ -203,12 +301,12 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
             return nil
         }
         let started = Date()
-        let system = PromptV1.cleanupPrompt(tone: tone, activePromptText: p.activePromptText,
-                                            vocabulary: p.vocabulary, spellings: p.spellings)
         do {
             let response = try await OpenAIClient(apiKey: p.llm.key, session: session(forProviderId: p.llm.providerId))
-                .cleanup(system: system, transcript: raw, config: p.llm.config,
-                         maxTokens: Self.outputTokenBudget(chars: raw.count), deadline: TimeoutPolicy.cleanup)
+                .cleanup(system: Self.polishPrompt(p, tone: tone), transcript: raw, config: p.llm.config,
+                         maxTokens: Self.outputTokenBudget(chars: raw.count),
+                         maxLetters: ValidationGate.letterLimit(raw: raw), deadline: TimeoutPolicy.cleanup)
+            lock.withLock { lastPolishContact = Date() }
             Log.transcription.notice("LLM polish in \(Self.elapsed(since: started), privacy: .public)")
             let candidate = ValidationGate.stripArtifacts(response)
             let verdict = ValidationGate.validate(raw: raw, cleaned: candidate)
@@ -218,7 +316,9 @@ public final class OpenAITranscriptionService: TranscriptionServicing, @unchecke
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            Log.transcription.info("Text cleanup unavailable; using original transcript")
+            // An aborted request surfaces as a URL error, not a CancellationError.
+            try Task.checkCancellation()
+            Log.transcription.notice("LLM polish unusable after \(Self.elapsed(since: started), privacy: .public) (\(String(describing: error), privacy: .public)); keeping raw")
             return nil
         }
     }

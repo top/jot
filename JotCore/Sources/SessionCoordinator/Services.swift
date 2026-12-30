@@ -19,6 +19,12 @@ import Foundation
 public protocol TranscriptionServicing: Sendable {
     /// Returns (rawTranscript, cleanedTranscript). Throws TranscriptionError.
     func transcribe(audioURL: URL, durationSeconds: Double, context: DictationContext) async throws -> TranscriptionResult
+    /// A dictation is starting: get ready to answer. Must return immediately.
+    func warmUp(context: DictationContext)
+}
+
+public extension TranscriptionServicing {
+    func warmUp(context: DictationContext) {}
 }
 
 public struct TranscriptionResult: Equatable, Sendable {

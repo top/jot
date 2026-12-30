@@ -119,7 +119,8 @@ thinking is disabled; it deliberately leaves inference behavior to the server.
 Jot does not infer support from model names, hide reasoning as a substitute for
 disabling it, or remove rejected parameters and retry. If cleanup is rejected,
 times out, or fails validation, the original transcript is used with local
-dictionary replacements. Cleanup allows up to 60 seconds. A server that silently ignores controls cannot provide
+dictionary replacements. Cleanup is streamed: it is abandoned after 10 seconds
+without an answer, 5 seconds without progress, or 60 seconds in total. A server that silently ignores controls cannot provide
 a no-thinking guarantee; verify support with your provider.
 
 Accessibility changes are checked every second while Jot is running, including
@@ -132,8 +133,9 @@ Protocol references: [vLLM](https://docs.vllm.ai/en/latest/features/reasoning_ou
 
 Connection checking and model fetching query `/models` and do not prove that either model works.
 Unsupported or unreachable checks allow saving an unverified configuration.
-Service costs and data handling depend on your provider. Recordings retain the
-existing 3-minute limit. See [release instructions](docs/RELEASING.md) for
+Service costs and data handling depend on your provider. Recordings longer than
+75 seconds are recognised in pieces cut at pauses, so length is not limited by
+the model; a forgotten hands-free session stops after an hour. See [release instructions](docs/RELEASING.md) for
 opening an unnotarized build.
 
 ## How it works

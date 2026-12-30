@@ -74,6 +74,9 @@ final class DictationCoordinatorTests: XCTestCase {
         let partials: AsyncStream<String>
         let partialSink: AsyncStream<String>.Continuation
         private(set) var aborted = false
+        var finished: TranscriptionResult?
+        var isPaused = false
+        func finish(frames: Int64) async throws -> TranscriptionResult? { finished }
         init() { (partials, partialSink) = AsyncStream<String>.makeStream() }
         nonisolated func enqueue(_ pcm: Data) {}
         func abort() async { aborted = true; partialSink.finish() }
@@ -195,9 +198,19 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(c.lastResult, "clean")
     }
 
-    /// The live preview is cut at pauses ("就是。当前。") and must never be what
-    /// lands: the final text comes from the whole recording.
-    func testLivePreviewNeverBecomesTheResult() async {
+    func testLiveResultLandsWithoutASecondRecognition() async {
+        let live = FakeLive()
+        live.finished = TranscriptionResult(rawTranscript: "um hi", cleanedTranscript: "Hi.", modelID: "live")
+        let c = makeCoordinator(live: live)
+        c.handle(.begin)
+        await pump()
+        c.handle(.finalize)
+        await settle()
+        XCTAssertEqual(inserter.insertedText, "Hi.")
+    }
+
+    /// No live result: the recording on disk decides, never the bubble's text.
+    func testBubbleTextNeverBecomesTheResult() async {
         let live = FakeLive()
         let c = makeCoordinator(live: live)
         c.handle(.begin)
@@ -209,7 +222,7 @@ final class DictationCoordinatorTests: XCTestCase {
 
         c.handle(.finalize)
         await settle()
-        XCTAssertTrue(live.aborted, "preview stops at key-up")
+        XCTAssertTrue(live.aborted, "live work stops before the upload")
         XCTAssertEqual(c.state, .done(.inserted))
         XCTAssertEqual(inserter.insertedText, "clean")
     }
@@ -536,9 +549,9 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(c.state, stateBefore)
     }
 
-    func testRecordingCapConstantsMatchThreeMinuteWindow() {
-        XCTAssertEqual(DictationCoordinator.recordingWarnSeconds, 150)
-        XCTAssertEqual(DictationCoordinator.recordingCapSeconds, 180)
+    func testRecordingCapWarnsThirtySecondsAhead() {
+        XCTAssertEqual(DictationCoordinator.recordingCapSeconds, 3600)
+        XCTAssertEqual(DictationCoordinator.recordingWarnSeconds, 3570)
     }
 
     func testRecordingCapAutoFinalizesWithoutTrailingCapture() async {

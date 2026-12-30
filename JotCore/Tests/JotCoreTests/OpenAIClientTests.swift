@@ -5,14 +5,17 @@ import XCTest
 final class OpenAIClientTests: XCTestCase {
     private final class MockProtocol: URLProtocol, @unchecked Sendable {
         static var handler: ((URLRequest) throws -> (Int, Data))?
+        static var contentType = "application/json"
+        static var hang = false
 
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func startLoading() {
+            if Self.hang { return }
             do {
                 let (status, data) = try Self.handler!(request)
                 let response = HTTPURLResponse(url: request.url!, statusCode: status,
-                    httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    httpVersion: nil, headerFields: ["Content-Type": Self.contentType])!
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: data)
                 client?.urlProtocolDidFinishLoading(self)
@@ -52,7 +55,7 @@ final class OpenAIClientTests: XCTestCase {
                     XCTAssertEqual(request.url?.path, "/v1/chat/completions")
                     let body = try Self.requestBody(request)
                     XCTAssertEqual(body["model"] as? String, "llm")
-                    XCTAssertEqual(body["stream"] as? Bool, false)
+                    XCTAssertEqual(body["stream"] as? Bool, true)
                     let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
                     XCTAssertEqual(messages, [["role": "system", "content": "Rules."], ["role": "user", "content": "<transcript>\nClean this.\n</transcript>"]])
                     XCTAssertEqual(body.count, control == .none ? 4 : 5) // + temperature
@@ -109,6 +112,53 @@ final class OpenAIClientTests: XCTestCase {
             config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm",
                                  llmThinkingEnabled: true, llmThinkingControl: .chatTemplate),
             maxTokens: 90, deadline: 2)
+    }
+
+    private func streamedCleanup(_ lines: [String], maxLetters: Int? = nil) async throws -> String {
+        let client = OpenAIClient(apiKey: "", session: session { _ in
+            (200, Data(lines.map { "data: \($0)\n\n" }.joined().utf8))
+        })
+        MockProtocol.contentType = "text/event-stream"
+        defer { MockProtocol.contentType = "application/json" }
+        return try await client.cleanup(system: "s", transcript: "x",
+            config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm"),
+            maxTokens: 90, maxLetters: maxLetters, deadline: 2)
+    }
+
+    private static func delta(_ text: String, finish: String = "null") -> String {
+        #"{"choices":[{"delta":{"content":"\#(text)"},"finish_reason":\#(finish)}]}"#
+    }
+
+    func testStreamedCleanup() async throws {
+        let text = try await streamedCleanup([Self.delta("你好，"), Self.delta("世界。"), Self.delta("", finish: "\"stop\""), "[DONE]"])
+        XCTAssertEqual(text, "你好，世界。")
+
+        let bad: [(String, [String], Int?)] = [
+            ("overlong_completion", [Self.delta("abcdef"), Self.delta("ghijkl")], 8),
+            ("truncated_completion", [Self.delta("abc", finish: "\"length\"")], nil),
+            // The connection dropped mid-answer: half a cleanup is no cleanup.
+            ("truncated_completion", [Self.delta("abc")], nil),
+        ]
+        for (reason, lines, limit) in bad {
+            do {
+                _ = try await streamedCleanup(lines, maxLetters: limit)
+                XCTFail("expected \(reason)")
+            } catch let error as TranscriptionError { XCTAssertEqual(error, .network(reason)) }
+        }
+    }
+
+    func testSilentCleanupServerIsAbandonedQuickly() async throws {
+        let client = OpenAIClient(apiKey: "", session: session { _ in throw URLError(.unknown) })
+        MockProtocol.hang = true
+        defer { MockProtocol.hang = false }
+        let started = Date()
+        do {
+            _ = try await client.cleanup(system: "s", transcript: "x",
+                config: OpenAIConfig(baseURL: "http://localhost:8000/v1", llmModel: "llm"),
+                maxTokens: 90, deadline: 30, firstByte: 0.3)
+            XCTFail("expected timeout")
+        } catch let error as TranscriptionError { XCTAssertEqual(error, .timeout) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
     }
 
     func testRejectedThinkingControlDoesNotRetryWithoutIt() async throws {

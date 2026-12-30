@@ -259,54 +259,213 @@ final class MultiProviderTests: XCTestCase {
         XCTAssertFalse(OpenAITranscriptionService.plausibleLength(String(repeating: "x", count: 500), durationSeconds: 2))
     }
 
-    // MARK: - Live preview (segmented)
+    // MARK: - Live recognition
 
-    /// Feeds speech/pause pairs, waits for the `expected` preview, then stops it.
-    /// (Partials keep only the newest value, so waiting on a count could hang.)
-    private func runPreview(_ settings: SettingsStore, utterances: Int, expected: String) async -> [String] {
-        let service = makeService(settings: settings, session: stubSession())
-        let live = SegmentedLiveTranscriber.make(service: service, context: DictationContext())!
-        for _ in 0..<utterances {
-            for chunk in SpeechSegmenterTests.chunks(seconds: 4, amplitude: 8_000) { live.enqueue(chunk) }
-            for chunk in SpeechSegmenterTests.chunks(seconds: 1, amplitude: 0) { live.enqueue(chunk) }
-        }
-        var seen: [String] = []
-        for await partial in live.partials {
-            seen.append(partial)
-            if partial == expected { break }
-        }
-        await live.abort()
-        return seen
-    }
+    private var speech: (Double) -> [Data] { { SpeechSegmenterTests.chunks(seconds: $0, amplitude: 8_000) } }
+    private var quiet: (Double) -> [Data] { { SpeechSegmenterTests.chunks(seconds: $0, amplitude: 0) } }
 
-    func testPreviewShowsSegmentsAndNeverPolishes() async {
+    /// ASR answers with the length of the audio it was sent; the LLM adds "!".
+    private func stubLengths() -> (settings: SettingsStore, calls: Calls) {
         let settings = configureOneStep(asrModel: "whisper")
         settings.setOneStepAudioChat(false)
         settings.setSmartCleanupPass(true)
-        var asrCalls = 0, llmCalls = 0
+        let calls = Calls()
         TestURLProtocol.handler = { request in
+            let body = Self.body(request)
             if request.url?.path == "/v1/audio/transcriptions" {
-                asrCalls += 1
-                return (200, Data((asrCalls == 1 ? #"{"text":"um so the meeting is at two"}"# : #"{"text":"on thursday"}"#).utf8))
+                let seconds = String(format: "heard%.0f", Double(body.count) / 32_000)
+                calls.add("asr " + seconds)
+                return (200, Data(#"{"text":"\#(seconds)"}"#.utf8))
             }
-            llmCalls += 1
-            return (200, Data(#"{"choices":[{"message":{"content":"x"}}]}"#.utf8))
+            let messages = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["messages"] as? [[String: Any]]
+            let raw = (messages?.last?["content"] as? String ?? "").components(separatedBy: "\n").dropFirst().first ?? ""
+            calls.add("llm " + raw)
+            return (200, Data(#"{"choices":[{"message":{"content":"\#(raw)!"}}]}"#.utf8))
         }
-        let seen = await runPreview(settings, utterances: 2, expected: "um so the meeting is at two on thursday")
-        XCTAssertEqual(seen.last, "um so the meeting is at two on thursday")
-        XCTAssertEqual(llmCalls, 0, "polish runs once, on the whole recording — never on the preview")
+        return (settings, calls)
     }
 
-    func testPreviewSurvivesAFailedSegment() async {
-        let settings = configureOneStep(asrModel: "whisper")
-        settings.setOneStepAudioChat(false)
-        var asrCalls = 0
-        TestURLProtocol.handler = { _ in
-            asrCalls += 1
-            return asrCalls == 1 ? (400, Data(#"{"error":{"message":"bad"}}"#.utf8)) : (200, Data(#"{"text":"second"}"#.utf8))
+    private final class Calls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [String] = []
+        func add(_ call: String) { lock.withLock { list.append(call) } }
+        var all: [String] { lock.withLock { list } }
+        func wait(for call: String) async {
+            for _ in 0..<500 where !all.contains(call) { try? await Task.sleep(nanoseconds: 5_000_000) }
         }
-        let seen = await runPreview(settings, utterances: 2, expected: "second")
-        XCTAssertEqual(seen.first, "second", "a missed preview segment doesn't stop the next one")
+    }
+
+    private static func body(_ request: URLRequest) -> Data {
+        guard let stream = request.httpBodyStream else { return request.httpBody ?? Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data(), buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { return data }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+    }
+
+    private func makeLive(_ settings: SettingsStore) -> LiveTranscriber {
+        LiveTranscriber.make(service: makeService(settings: settings, session: stubSession()), context: DictationContext())!
+    }
+
+    private func feed(_ live: LiveTranscriber, _ chunks: [Data]) -> Int64 {
+        chunks.forEach { live.enqueue($0) }
+        return Int64(chunks.reduce(0) { $0 + $1.count } / 2)
+    }
+
+    func testPauseResultIsReadyAtKeyUp() async throws {
+        let (settings, calls) = stubLengths()
+        let live = makeLive(settings)
+        let frames = feed(live, speech(2.5) + quiet(0.5))
+        await calls.wait(for: "llm heard3")
+        let before = calls.all
+        let result = try await live.finish(frames: frames)
+        XCTAssertEqual(result?.rawTranscript, "heard3")
+        XCTAssertEqual(result?.cleanedTranscript, "heard3!")
+        XCTAssertEqual(calls.all, before, "key-up sends nothing: the pause already did the work")
+        await live.abort()
+    }
+
+    /// A real room is not steady: one louder moment in the pause must not cost
+    /// the head start for good.
+    func testRoomNoiseInThePauseIsHeardAgain() async throws {
+        let (settings, calls) = stubLengths()
+        let live = makeLive(settings)
+        func room(_ amplitudes: [Double]) -> [Data] { amplitudes.flatMap { SpeechSegmenterTests.chunks(seconds: 0.1, amplitude: $0) } }
+        var frames = feed(live, speech(2.5) + room([40, 75, 75, 75, 75]))
+        await calls.wait(for: "llm heard3")
+        frames += feed(live, room([120, 120] + Array(repeating: 75, count: 8)))
+        await calls.wait(for: "llm heard4")
+        let before = calls.all
+        XCTAssertTrue(live.isPaused)
+        let result = try await live.finish(frames: frames)
+        XCTAssertEqual(result?.cleanedTranscript, "heard4!")
+        XCTAssertEqual(calls.all, before)
+        await live.abort()
+    }
+
+    /// Same words after a doubtful noise: heard again, but not polished again.
+    func testSameWordsKeepTheirPolish() async throws {
+        let (settings, calls) = stubLengths()
+        let live = makeLive(settings)
+        func room(_ amplitudes: [Double]) -> [Data] { amplitudes.flatMap { SpeechSegmenterTests.chunks(seconds: 0.1, amplitude: $0) } }
+        var frames = feed(live, speech(2.5) + room([40, 75, 75, 75, 75]))
+        await calls.wait(for: "llm heard3")
+        try await Task.sleep(nanoseconds: 50_000_000) // let the pass finish
+        frames += feed(live, room([75, 120])) // 3.2s: still "heard3"
+        let result = try await live.finish(frames: frames)
+        XCTAssertEqual(result?.cleanedTranscript, "heard3!")
+        XCTAssertEqual(calls.all.filter { $0 == "asr heard3" }.count, 2, "the doubtful sound was listened to")
+        XCTAssertEqual(calls.all.filter { $0 == "llm heard3" }.count, 1)
+        await live.abort()
+    }
+
+    func testSpeechAfterThePauseIsNeverLost() async throws {
+        let (settings, calls) = stubLengths()
+        let live = makeLive(settings)
+        var frames = feed(live, speech(2.5) + quiet(0.5))
+        await calls.wait(for: "llm heard3")
+        // A last word far quieter than the rest still counts as speech.
+        frames += feed(live, SpeechSegmenterTests.chunks(seconds: 1, amplitude: 100))
+        let result = try await live.finish(frames: frames)
+        XCTAssertEqual(result?.rawTranscript, "heard4", "the whole window again, not just the new second")
+        await live.abort()
+    }
+
+    func testBubbleShowsTheWholeWindow() async {
+        let (settings, _) = stubLengths()
+        let live = makeLive(settings)
+        _ = feed(live, speech(2.5) + quiet(0.5))
+        var iterator = live.partials.makeAsyncIterator()
+        let first = await iterator.next()
+        XCTAssertEqual(first, "heard3")
+        _ = feed(live, speech(2.5) + quiet(0.5))
+        let second = await iterator.next()
+        XCTAssertEqual(second, "heard6", "recognised whole again, not as a second clip")
+        await live.abort()
+    }
+
+    func testMissingAudioFallsBackToTheRecording() async throws {
+        let (settings, _) = stubLengths()
+        let live = makeLive(settings)
+        let frames = feed(live, speech(2.5) + quiet(0.5))
+        let result = try await live.finish(frames: frames + 1_600)
+        XCTAssertNil(result)
+        await live.abort()
+    }
+
+    /// 100s, live and from disk: same cut, both parts in order, nothing dropped.
+    func testLongRecordingsAreCutAtAPause() async throws {
+        let (settings, calls) = stubLengths()
+        let audio = speech(50) + quiet(1) + speech(49)
+        let live = makeLive(settings)
+        let frames = feed(live, audio)
+        let result = try await live.finish(frames: frames)
+        XCTAssertEqual(result?.rawTranscript, "heard51 heard49")
+        XCTAssertEqual(result?.cleanedTranscript, "heard51! heard49!")
+        await live.abort()
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+        let url = folder.appendingPathComponent("audio.caf")
+        let writer = try CAFWriter(url: url, format: format)
+        for chunk in audio {
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_600)!
+            buffer.frameLength = 1_600
+            chunk.withUnsafeBytes { memcpy(buffer.int16ChannelData![0], $0.baseAddress!, chunk.count) }
+            try writer.write(buffer)
+        }
+        writer.close()
+        let batch = try await makeService(settings: settings, session: stubSession())
+            .transcribe(audioURL: url, durationSeconds: 100, context: DictationContext())
+        XCTAssertEqual(batch.rawTranscript, "heard51 heard49")
+        XCTAssertFalse(calls.all.isEmpty)
+    }
+
+    /// Field bug: the 1.6s of silence after the last piece came back as the
+    /// user's dictionary, and landed in the text.
+    func testSilentTailIsNotRecognised() async throws {
+        let (settings, calls) = stubLengths()
+        let live = makeLive(settings)
+        var frames = feed(live, speech(46))
+        try await Task.sleep(nanoseconds: 200_000_000) // real audio trickles in; let the refresh answer
+        frames += feed(live, quiet(0.4))
+        await calls.wait(for: "llm heard46")
+        frames += feed(live, quiet(1.6))
+        let result = try await live.finish(frames: frames)
+        XCTAssertEqual(result?.cleanedTranscript, "heard46!")
+        XCTAssertEqual(calls.all.filter { $0 == "asr heard46" }.count, 1, "the pause's pass became the piece")
+        XCTAssertFalse(calls.all.contains { $0.hasPrefix("asr heard1") || $0.hasPrefix("asr heard2") })
+        await live.abort()
+    }
+
+    func testVocabularyEcho() {
+        let terms = ["词条", "Alpha", "Bravo", "Charlie", "Delta Two OS"]
+        let echo = { OpenAITranscriptionService.isVocabularyEcho($0, of: terms) }
+        XCTAssertTrue(echo("词条, Alpha, Bravo, Charlie, Delta Two OS."))
+        XCTAssertTrue(echo("Alpha，Bravo，charlie"))
+        XCTAssertFalse(echo("Alpha, Bravo"), "two terms can be a real answer")
+        XCTAssertFalse(echo("Bravo, Alpha, Charlie"))
+        XCTAssertFalse(echo("我们用 Alpha, Bravo, Charlie"))
+    }
+
+    func testJoiningPieces() {
+        XCTAssertEqual(OpenAITranscriptionService.join(["你好。", "世界", "ok", "then"]), "你好。世界ok then")
+    }
+
+    func testWarmUpOnlyWhenThePolishIsCold() async {
+        let (settings, calls) = stubLengths()
+        let service = makeService(settings: settings, session: stubSession())
+        service.warmUp(context: DictationContext())
+        service.warmUp(context: DictationContext())
+        await calls.wait(for: "llm ")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(calls.all, ["llm "])
     }
 }
 

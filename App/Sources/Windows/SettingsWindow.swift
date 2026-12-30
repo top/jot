@@ -547,7 +547,7 @@ struct ModelsPane: View {
                     ? "The LLM model below receives the audio directly (chat/completions + input_audio) and returns polished text in one request. It must accept audio input (e.g. Qwen-Omni, Voxtral on llama.cpp or vLLM). If an ASR model is also set, it is used as a fallback on network errors."
                     : "A speech model transcribes, then an optional LLM pass polishes. Works with any OpenAI-compatible provider.")
                 if liveTranscription {
-                    Text("Live: a preview appears while you talk, sent in pieces at your pauses, so it uses extra requests. The final text always comes from the whole recording.")
+                    Text("Live: the words appear while you talk, and at each pause the text is finished ahead of time, so it lands sooner when you stop. The audio is recognized several times over — best with a local or unmetered server.")
                 }
             }
         }

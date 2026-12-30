@@ -23,6 +23,15 @@ public enum TimeoutPolicy {
     /// The optional polish pass; past this the raw transcript is used.
     public static let cleanup: TimeInterval = 60
 
+    /// The polish must show signs of life, or the raw transcript is used: this
+    /// long for the first byte, then this long between any two lines. A model
+    /// server that is still loading would otherwise hold the words for `cleanup`.
+    public static let cleanupFirstByte: TimeInterval = 10
+    public static let cleanupStall: TimeInterval = 5
+
+    /// Loading a local model can take minutes; nobody is waiting on this one.
+    public static let warmUp: TimeInterval = 180
+
     /// Overall per-request deadline. Scales gently with audio length:
     /// 5s clip → 31s; 10min clip → 2.5min. Never the unbounded 2×duration formula.
     public static func overallDeadline(audioDuration: TimeInterval) -> TimeInterval {

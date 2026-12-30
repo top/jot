@@ -79,9 +79,11 @@ public final class DictationCoordinator: ObservableObject {
     /// room. This clause can only ever prevent a discard, never cause one.
     static let discardSNRThreshold: Double = 6
 
-    /// F20: soft warning (HUD countdown) at 2:30, hard stop + transcribe at 3:00.
-    public static let recordingWarnSeconds: TimeInterval = 150
-    public static let recordingCapSeconds: TimeInterval = 180
+    /// Length costs nothing any more (long recordings are recognised in pieces);
+    /// this only catches a hands-free session someone walked away from.
+    /// The HUD counts down the last 30 seconds.
+    public static let recordingWarnSeconds: TimeInterval = recordingCapSeconds - 30
+    public static let recordingCapSeconds: TimeInterval = 3600
 
     private var capStopTask: Task<Void, Never>?
     /// The in-flight transcription task — cancelled when the user cancels the
@@ -117,11 +119,10 @@ public final class DictationCoordinator: ObservableObject {
             Task { await live.abort() }
         }
     }
-    /// The live preview for the CURRENT session, if live mode is on.
+    /// Live recognition for the CURRENT session, if live mode is on.
     /// Never outlives `session` — see the `didSet` above.
     private var liveSession: LiveTranscribing?
-    /// The words the model currently thinks it heard. Display only — never
-    /// inserted, never stored. Cleared whenever a session ends so a fast second
+    /// What has been heard so far, for the bubble. Cleared whenever a session ends so a fast second
     /// dictation cannot show the previous one's tail.
     @Published public private(set) var partialTranscript: String = ""
     private var partialPump: Task<Void, Never>?
@@ -326,6 +327,7 @@ public final class DictationCoordinator: ObservableObject {
             noiseFloor = NoiseFloorEstimator()
             noiseHandlingActive = noiseHandlingEnabled()
 
+            transcription.warmUp(context: context)
             let capture = audioFactory()
             self.capture = capture
             capture.onLevel = { [weak self] level in
@@ -518,7 +520,9 @@ public final class DictationCoordinator: ObservableObject {
         let engine = capture
         let starting = startTask
         capture = nil
+        // The level alone cannot tell a noisy room from a voice; live recognition can.
         let wasSpeaking = allowTrailingCapture && latestLevel >= currentTrailingThreshold()
+            && liveSession?.isPaused != true
         micLevel = 0
         let stopping = Task { @MainActor [weak self] in
             if wasSpeaking, let engine {
@@ -631,19 +635,25 @@ public final class DictationCoordinator: ObservableObject {
         inFlightTask = Task { [weak self] in
             guard let self else { return }
             do {
-                // The preview has done its job; stop it before the final
-                // upload so its last segment requests don't compete with it.
-                await self.liveSession?.abort()
-                let outcome = try await self.transcription.transcribe(
-                    audioURL: FileLayout.audioCAF(in: session.folder),
-                    durationSeconds: result.durationSeconds,
-                    context: session.context
-                )
+                let outcome: TranscriptionResult
+                if let live = self.liveSession, let heard = try await live.finish(frames: result.framesWritten) {
+                    outcome = heard
+                } else {
+                    // Its leftover requests must not compete with the upload.
+                    await self.liveSession?.abort()
+                    outcome = try await self.transcription.transcribe(
+                        audioURL: FileLayout.audioCAF(in: session.folder),
+                        durationSeconds: result.durationSeconds,
+                        context: session.context
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 if !self.partialTranscript.isEmpty {
-                    // The bubble showed the preview; now show how the final text
-                    // differs from it before it lands.
-                    let diff = TranscriptDiff.segments(verbatim: self.partialTranscript, cleaned: outcome.cleanedTranscript)
+                    // The bubble showed what was heard; now show the edit made to
+                    // it. Long texts skip that: the diff is quadratic, and one
+                    // line could not show it anyway.
+                    let diff = outcome.rawTranscript.count <= 400
+                        ? TranscriptDiff.segments(verbatim: outcome.rawTranscript, cleaned: outcome.cleanedTranscript) : []
                     self.correctionSegments = diff.contains(where: \.isCut) ? diff : []
                     self.correctedTranscript = outcome.cleanedTranscript
                 }

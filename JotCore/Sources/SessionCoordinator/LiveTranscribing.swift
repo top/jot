@@ -14,22 +14,28 @@
 
 import Foundation
 
-/// The coordinator's view of a live preview.
+/// Recognition that runs while the user is still talking.
 ///
-/// Display only, by contract: nothing here can reach the cursor, History or
-/// `rawTranscript`. The final text always comes from the whole recording via
-/// `TranscriptionServicing` — text transcribed from pause-cut pieces breaks
-/// sentences wherever the speaker paused, so it is never trusted as the result.
+/// `partials` feed the HUD bubble. `finish` may return the finished dictation —
+/// or nil, and then the recording on disk goes through `TranscriptionServicing`
+/// as if there had been no live session.
 public protocol LiveTranscribing: AnyObject, Sendable {
     /// Called from the audio write queue for every converted buffer.
     /// **Must not block and must not await** — that queue owns the CAF file
     /// handle and the waiter `stop()` parks on.
     nonisolated func enqueue(_ pcm: Data)
 
+    /// The speaker stopped a moment ago, judged against this room's own noise.
+    var isPaused: Bool { get }
+
+    /// The recording is over and `frames` were written to disk. nil unless every
+    /// one of them was heard here too: the file is the truth.
+    func finish(frames: Int64) async throws -> TranscriptionResult?
+
     /// Tear down without waiting. Idempotent; called from every path that
-    /// abandons a session, and at key-up.
+    /// abandons a session.
     func abort() async
 
-    /// Speculative text, for display only. Each value replaces the last.
+    /// What has been heard so far. Each value replaces the last.
     var partials: AsyncStream<String> { get }
 }
