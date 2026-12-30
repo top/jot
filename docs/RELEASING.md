@@ -27,8 +27,8 @@ Mac. They are not notarized by Apple.
    ```
 
 The Release workflow only runs by hand and signs ad-hoc. Use it on a branch for
-a test artifact; running it on a tag replaces that release's ZIP. CI runs the
-tests and a Debug build on pushes to `main` and on pull requests. For local
+a test artifact; running it on a tag replaces that release's ZIP. CI (tests and a Debug
+build) also runs only by hand. For local
 testing without a ZIP, use `./scripts/build.sh`.
 
 ## Install an unnotarized build
@@ -45,7 +45,7 @@ together: both retain the Jot name and `jot://` URL scheme.
 
 ## Verify before distribution
 
-Confirm CI tests pass, download the ZIP, and smoke-test installation,
+Confirm the tests pass locally, download the ZIP, and smoke-test installation,
 onboarding, permissions, dictation, and History retry. The workflow's syntax
 can be checked locally, but packaging and launch behavior need a successful
 GitHub macOS runner build and an installation test.
